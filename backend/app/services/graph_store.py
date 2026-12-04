@@ -138,6 +138,15 @@ class KnowledgeGraphStore:
             await self.driver.close()
             self.driver = None
 
+    async def ensure_neo4j(self) -> bool:
+        if self.driver is not None and self.neo4j_connected:
+            try:
+                await self.driver.verify_connectivity()
+                return True
+            except Exception:
+                pass
+        return await self.connect_neo4j()
+
     def _resolve_entity_id(self, name: str) -> str:
         """Fuzzy + canonical entity resolution to prevent duplicate nodes like 'Neo4j' vs 'Neo4j DB'."""
         candidate = _canonical_id(name)

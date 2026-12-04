@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Database, KeyRound, Layers, ShieldCheck } from 'lucide-react';
 import { api } from '../api';
 import type { SystemStatus } from '../types';
@@ -10,10 +10,15 @@ interface Props {
 
 export const ArchitectureLab: React.FC<Props> = ({ status, onRefresh }) => {
   const [neo4jUri, setNeo4jUri] = useState(status?.neo4j.uri || 'bolt://localhost:7687');
-  const [neo4jUser, setNeo4jUser] = useState('neo4j');
-  const [neo4jPassword, setNeo4jPassword] = useState('nexusgraph123');
+  const [neo4jUser, setNeo4jUser] = useState(status?.neo4j.user || 'neo4j');
+  const [neo4jPassword, setNeo4jPassword] = useState('');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (status?.neo4j.uri) setNeo4jUri(status.neo4j.uri);
+    if (status?.neo4j.user) setNeo4jUser(status.neo4j.user);
+  }, [status?.neo4j.uri, status?.neo4j.user]);
 
   const handleSelectModel = async (modelId: string) => {
     setSaving(true);
@@ -45,7 +50,7 @@ export const ArchitectureLab: React.FC<Props> = ({ status, onRefresh }) => {
       const res = await api.updateConfig({
         neo4j_uri: neo4jUri,
         neo4j_user: neo4jUser,
-        neo4j_password: neo4jPassword,
+        ...(neo4jPassword.trim() ? { neo4j_password: neo4jPassword } : {}),
       });
       setNotice(
         res.neo4j_connected
@@ -226,7 +231,7 @@ export const ArchitectureLab: React.FC<Props> = ({ status, onRefresh }) => {
               type="password"
               value={neo4jPassword}
               onChange={(e) => setNeo4jPassword(e.target.value)}
-              placeholder="password"
+              placeholder="password (kept if blank)"
               className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-xs text-white outline-none focus:border-cyan-400/60"
             />
             <button

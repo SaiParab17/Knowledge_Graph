@@ -34,5 +34,9 @@ python -m venv .venv
 cd frontend && npm install && npm run build && cd ..
 
 # Launch KnowledgeMesh (http://127.0.0.1:8000)
+
+
 .\start.ps1
+
+pass:0XjxFr35nQTejuNZgNBsVVKX3gckGIg8w1QFUxTxDiI
 ```

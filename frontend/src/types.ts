@@ -98,6 +98,7 @@ export interface SystemStatus {
   neo4j: {
     connected: boolean;
     uri: string;
+    user?: string;
     backend: 'neo4j' | 'local_mirror';
     error?: string | null;
   };

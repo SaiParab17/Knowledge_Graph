@@ -60,11 +60,13 @@ async def health() -> Dict[str, Any]:
 
 @app.get("/api/status")
 async def get_status() -> Dict[str, Any]:
+    await graph_store.ensure_neo4j()
     key_info = await llm_client.get_key_status()
     return {
         "neo4j": {
             "connected": graph_store.neo4j_connected,
             "uri": settings.neo4j_uri,
+            "user": settings.neo4j_user,
             "backend": "neo4j" if graph_store.neo4j_connected else "local_mirror",
             "error": graph_store.last_neo4j_error,
         },
