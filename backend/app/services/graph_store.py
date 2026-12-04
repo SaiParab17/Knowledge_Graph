@@ -74,6 +74,10 @@ class KnowledgeGraphStore:
             edges.append({"id": key, "source": u, "target": v, **attrs})
         self.mirror_path.write_text(json.dumps({"nodes": nodes, "edges": edges}, indent=2), encoding="utf-8")
 
+    def _session(self):
+        db = settings.neo4j_database or None
+        return self.driver.session(database=db)
+
     async def connect_neo4j(self) -> bool:
         if self.driver is not None:
             try:
@@ -82,28 +86,52 @@ class KnowledgeGraphStore:
                 pass
             self.driver = None
 
-        try:
-            driver = AsyncGraphDatabase.driver(
-                settings.neo4j_uri,
-                auth=(settings.neo4j_user, settings.neo4j_password),
-                connection_timeout=3.0,
-            )
-            await driver.verify_connectivity()
-            async with driver.session(database=settings.neo4j_database) as session:
-                await session.run(
-                    "CREATE CONSTRAINT entity_id_unique IF NOT EXISTS "
-                    "FOR (e:Entity) REQUIRE e.id IS UNIQUE"
+        uris = [settings.neo4j_uri]
+        if settings.neo4j_uri.startswith("neo4j+s://"):
+            uris.append("neo4j+ssc://" + settings.neo4j_uri[len("neo4j+s://"):])
+
+        last_exc: Optional[Exception] = None
+        for uri in uris:
+            driver = None
+            try:
+                driver = AsyncGraphDatabase.driver(
+                    uri,
+                    auth=(settings.neo4j_user, settings.neo4j_password),
+                    connection_timeout=6.0,
                 )
-            self.driver = driver
-            self.neo4j_connected = True
-            self.last_neo4j_error = None
-            logger.info("Connected to Neo4j at %s", settings.neo4j_uri)
-            return True
-        except Exception as exc:
-            self.neo4j_connected = False
-            self.last_neo4j_error = str(exc)
-            logger.info("Neo4j not reachable at %s (%s); using local graph mirror", settings.neo4j_uri, exc)
-            return False
+                await driver.verify_connectivity()
+                try:
+                    async with driver.session(database=settings.neo4j_database or None) as session:
+                        await session.run(
+                            "CREATE CONSTRAINT entity_id_unique IF NOT EXISTS "
+                            "FOR (e:Entity) REQUIRE e.id IS UNIQUE"
+                        )
+                except Exception:
+                    settings.neo4j_database = None
+                    async with driver.session() as session:
+                        await session.run(
+                            "CREATE CONSTRAINT entity_id_unique IF NOT EXISTS "
+                            "FOR (e:Entity) REQUIRE e.id IS UNIQUE"
+                        )
+
+                settings.neo4j_uri = uri
+                self.driver = driver
+                self.neo4j_connected = True
+                self.last_neo4j_error = None
+                logger.info("Connected to Neo4j at %s", uri)
+                return True
+            except Exception as exc:
+                last_exc = exc
+                if driver is not None:
+                    try:
+                        await driver.close()
+                    except Exception:
+                        pass
+
+        self.neo4j_connected = False
+        self.last_neo4j_error = str(last_exc) if last_exc else "Unknown Neo4j connection error"
+        logger.info("Neo4j not reachable at %s (%s); using local graph mirror", settings.neo4j_uri, self.last_neo4j_error)
+        return False
 
     async def close(self) -> None:
         if self.driver is not None:
@@ -255,7 +283,7 @@ class KnowledgeGraphStore:
         if not self.driver:
             return
         try:
-            async with self.driver.session(database=settings.neo4j_database) as session:
+            async with self._session() as session:
                 if entities:
                     await session.run(
                         """
@@ -425,7 +453,7 @@ class KnowledgeGraphStore:
 
         if self.neo4j_connected and self.driver is not None:
             try:
-                async with self.driver.session(database=settings.neo4j_database) as session:
+                async with self._session() as session:
                     res = await session.run(cypher_query, seed_ids=valid_seeds)
                     records = [r.data() async for r in res]
                 for rec in records:
@@ -519,7 +547,7 @@ class KnowledgeGraphStore:
         """Execute live Neo4j Cypher if connected, or evaluate common Cypher patterns on the local mirror."""
         if self.neo4j_connected and self.driver is not None:
             try:
-                async with self.driver.session(database=settings.neo4j_database) as session:
+                async with self._session() as session:
                     result = await session.run(query, **(params or {}))
                     records = [record.data() async for record in result]
                 return {"backend": "neo4j", "rows": records[:100], "count": len(records)}
@@ -597,7 +625,7 @@ class KnowledgeGraphStore:
 
         if self.neo4j_connected and self.driver is not None:
             try:
-                async with self.driver.session(database=settings.neo4j_database) as session:
+                async with self._session() as session:
                     await session.run("MATCH ()-[r {doc_id: $doc_id}]-() DELETE r", doc_id=doc_id)
                     await session.run(
                         "MATCH (e:Entity) WHERE $doc_id IN e.doc_ids "
@@ -613,7 +641,7 @@ class KnowledgeGraphStore:
         self._save_mirror()
         if self.neo4j_connected and self.driver is not None:
             try:
-                async with self.driver.session(database=settings.neo4j_database) as session:
+                async with self._session() as session:
                     await session.run("MATCH (n:Entity) DETACH DELETE n")
             except Exception as exc:
                 logger.warning("Neo4j clear failed: %s", exc)

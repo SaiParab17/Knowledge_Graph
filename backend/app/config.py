@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = "nexusgraph123"
-    neo4j_database: str = "neo4j"
+    neo4j_database: Optional[str] = None
 
     embedding_provider: str = "local"  # "local" or "openrouter"
     local_embedding_model: str = "BAAI/bge-small-en-v1.5"

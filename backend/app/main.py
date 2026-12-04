@@ -312,6 +312,7 @@ async def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
             settings.neo4j_user = req.neo4j_user
         if req.neo4j_password:
             settings.neo4j_password = req.neo4j_password
+        settings.neo4j_database = None
         neo4j_reconnected = await graph_store.connect_neo4j()
 
     return {
