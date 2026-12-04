@@ -98,6 +98,9 @@ class KnowledgeGraphStore:
                     uri,
                     auth=(settings.neo4j_user, settings.neo4j_password),
                     connection_timeout=6.0,
+                    max_connection_lifetime=120.0,
+                    liveness_check_timeout=15.0,
+                    keep_alive=True,
                 )
                 await driver.verify_connectivity()
                 try:
@@ -281,7 +284,7 @@ class KnowledgeGraphStore:
 
         self._save_mirror()
 
-        if self.neo4j_connected and self.driver is not None:
+        if await self.ensure_neo4j():
             await self._write_neo4j(canonical_entities, edge_records, doc_id)
 
         return canonical_entities, new_nodes, new_edges
@@ -289,46 +292,51 @@ class KnowledgeGraphStore:
     async def _write_neo4j(
         self, entities: List[Dict[str, str]], edges: List[Dict[str, Any]], doc_id: str
     ) -> None:
-        if not self.driver:
-            return
-        try:
-            async with self._session() as session:
-                if entities:
-                    await session.run(
-                        """
-                        UNWIND $entities AS ent
-                        MERGE (e:Entity {id: ent.id})
-                        ON CREATE SET
-                            e.name = ent.name,
-                            e.type = ent.type,
-                            e.description = ent.description,
-                            e.doc_ids = [$doc_id]
-                        ON MATCH SET
-                            e.description = CASE WHEN size(ent.description) > size(coalesce(e.description,'')) THEN ent.description ELSE e.description END,
-                            e.doc_ids = CASE WHEN NOT $doc_id IN coalesce(e.doc_ids, []) THEN coalesce(e.doc_ids, []) + $doc_id ELSE e.doc_ids END
-                        """,
-                        entities=entities,
-                        doc_id=doc_id,
-                    )
-                for edge in edges:
-                    rel_label = re.sub(r"[^A-Z0-9_]", "_", edge["type"]) or "RELATED_TO"
-                    await session.run(
-                        f"""
-                        MATCH (s:Entity {{id: $source}}), (t:Entity {{id: $target}})
-                        MERGE (s)-[r:`{rel_label}` {{id: $id}}]->(t)
-                        ON CREATE SET r.description = $description, r.weight = 1.0, r.doc_id = $doc_id
-                        ON MATCH SET r.weight = coalesce(r.weight, 1.0) + 0.5
-                        """,
-                        source=edge["source"],
-                        target=edge["target"],
-                        id=edge["id"],
-                        description=edge["description"],
-                        doc_id=doc_id,
-                    )
-        except Exception as exc:
-            logger.warning("Neo4j write failed (%s); local mirror preserved", exc)
-            self.neo4j_connected = False
-            self.last_neo4j_error = str(exc)
+        for attempt in range(2):
+            if not self.driver:
+                if not await self.connect_neo4j():
+                    return
+            try:
+                async with self._session() as session:
+                    if entities:
+                        await session.run(
+                            """
+                            UNWIND $entities AS ent
+                            MERGE (e:Entity {id: ent.id})
+                            ON CREATE SET
+                                e.name = ent.name,
+                                e.type = ent.type,
+                                e.description = ent.description,
+                                e.doc_ids = [$doc_id]
+                            ON MATCH SET
+                                e.description = CASE WHEN size(ent.description) > size(coalesce(e.description,'')) THEN ent.description ELSE e.description END,
+                                e.doc_ids = CASE WHEN NOT $doc_id IN coalesce(e.doc_ids, []) THEN coalesce(e.doc_ids, []) + $doc_id ELSE e.doc_ids END
+                            """,
+                            entities=entities,
+                            doc_id=doc_id,
+                        )
+                    for edge in edges:
+                        rel_label = re.sub(r"[^A-Z0-9_]", "_", edge["type"]) or "RELATED_TO"
+                        await session.run(
+                            f"""
+                            MATCH (s:Entity {{id: $source}}), (t:Entity {{id: $target}})
+                            MERGE (s)-[r:`{rel_label}` {{id: $id}}]->(t)
+                            ON CREATE SET r.description = $description, r.weight = 1.0, r.doc_id = $doc_id
+                            ON MATCH SET r.weight = coalesce(r.weight, 1.0) + 0.5
+                            """,
+                            source=edge["source"],
+                            target=edge["target"],
+                            id=edge["id"],
+                            description=edge["description"],
+                            doc_id=doc_id,
+                        )
+                return
+            except Exception as exc:
+                logger.warning("Neo4j write attempt %d failed (%s)", attempt + 1, exc)
+                self.neo4j_connected = False
+                self.last_neo4j_error = str(exc)
+                if attempt == 0:
+                    await self.connect_neo4j()
 
     async def sync_local_to_neo4j(self) -> Dict[str, Any]:
         ok = await self.connect_neo4j()
@@ -460,7 +468,7 @@ class KnowledgeGraphStore:
         visited = set(valid_seeds)
         neo4j_used = False
 
-        if self.neo4j_connected and self.driver is not None:
+        if await self.ensure_neo4j() and self.driver is not None:
             try:
                 async with self._session() as session:
                     res = await session.run(cypher_query, seed_ids=valid_seeds)
@@ -554,7 +562,7 @@ class KnowledgeGraphStore:
 
     async def run_cypher(self, query: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Execute live Neo4j Cypher if connected, or evaluate common Cypher patterns on the local mirror."""
-        if self.neo4j_connected and self.driver is not None:
+        if await self.ensure_neo4j() and self.driver is not None:
             try:
                 async with self._session() as session:
                     result = await session.run(query, **(params or {}))
@@ -632,7 +640,7 @@ class KnowledgeGraphStore:
 
         self._save_mirror()
 
-        if self.neo4j_connected and self.driver is not None:
+        if await self.ensure_neo4j() and self.driver is not None:
             try:
                 async with self._session() as session:
                     await session.run("MATCH ()-[r {doc_id: $doc_id}]-() DELETE r", doc_id=doc_id)
@@ -648,7 +656,7 @@ class KnowledgeGraphStore:
     async def clear(self) -> None:
         self.graph.clear()
         self._save_mirror()
-        if self.neo4j_connected and self.driver is not None:
+        if await self.ensure_neo4j() and self.driver is not None:
             try:
                 async with self._session() as session:
                     await session.run("MATCH (n:Entity) DETACH DELETE n")
