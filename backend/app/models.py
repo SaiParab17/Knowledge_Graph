@@ -70,6 +70,7 @@ class IngestUrlRequest(BaseModel):
     title: Optional[str] = None
     chunk_size: int = Field(default=650, ge=200, le=2000)
     chunk_overlap: int = Field(default=100, ge=0, le=500)
+    extract_with_llm: bool = True
 
 
 class QueryRequest(BaseModel):

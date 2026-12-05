@@ -42,6 +42,11 @@ export interface DocumentMeta {
   source_type: string;
   created_at: string;
   chunk_count: number;
+  actual_chunk_count?: number;
+  vector_indexed?: boolean;
+  vector_status?: string;
+  graph_status?: string;
+  graph_error?: string | null;
   entity_count: number;
   relation_count: number;
   char_count: number;
@@ -110,6 +115,14 @@ export interface SystemStatus {
     embedding_dimension: number;
     embedding_provider: string;
     embedding_model: string;
+    integrity_ok?: boolean;
+  };
+  embedding?: {
+    provider: string;
+    model: string;
+    dimension: number;
+    ready: boolean;
+    error?: string | null;
   };
   graph_stats: {
     nodes: number;
@@ -120,6 +133,12 @@ export interface SystemStatus {
     fallback_models: string[];
     model_profiles: ModelProfile[];
     openrouter_key: Record<string, unknown>;
+  };
+  config_meta?: {
+    persisted_fields: string[];
+    runtime_only_fields: string[];
+    persisted_file: string;
+    secrets_policy: string;
   };
 }
 
@@ -132,6 +151,9 @@ export interface DemoPreset {
 
 export interface CompareModeResult {
   mode: 'vector' | 'graph' | 'hybrid';
+  intent?: string;
+  retrieval_skipped?: boolean;
+  note?: string;
   answer: string;
   model?: string;
   retrieval_ms?: number;
@@ -147,6 +169,7 @@ export interface CompareModeResult {
 
 export interface CompareResponse {
   question: string;
+  intent?: string;
   results: {
     vector: CompareModeResult;
     graph: CompareModeResult;

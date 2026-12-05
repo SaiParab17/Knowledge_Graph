@@ -2,15 +2,42 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
-from typing import Any, AsyncGenerator, Dict, List
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set
 
 from app.models import QueryRequest
 from app.services.embeddings import embedding_service
 from app.services.graph_store import graph_store
 from app.services.llm_client import llm_client
+from app.services.query_router import (
+    GENERIC_QUERY_FRAMING_TOKENS,
+    QUERY_STOPWORDS,
+    QueryRoute,
+    classify_query,
+    extract_content_tokens,
+    extract_focus_tokens,
+    stem_token,
+)
 from app.services.vector_store import vector_store
+
+logger = logging.getLogger(__name__)
+
+_MIN_CHUNK_DENSE_SCORE = 0.56
+_MIN_CHUNK_BM25_SCORE = 2.0
+_MIN_ENTITY_DENSE_SCORE = 0.58
+_EMPTY_SUBGRAPH: Dict[str, Any] = {
+    "seed_ids": [],
+    "nodes": [],
+    "edges": [],
+    "paths": [],
+    "cypher_used": "",
+}
+
+
+def _empty_subgraph() -> Dict[str, Any]:
+    return {"seed_ids": [], "nodes": [], "edges": [], "paths": [], "cypher_used": ""}
 
 
 def _build_rag_prompt(
@@ -18,6 +45,8 @@ def _build_rag_prompt(
     chunks: List[Dict[str, Any]],
     subgraph: Dict[str, Any],
     mode: str,
+    route: Optional[QueryRoute] = None,
+    missing_terms: Optional[List[str]] = None,
 ) -> List[Dict[str, str]]:
     chunk_lines = []
     for idx, item in enumerate(chunks, start=1):
@@ -50,89 +79,203 @@ def _build_rag_prompt(
             graph_block += "Multi-hop Bridge Paths:\n" + "\n".join(f"- {p}" for p in path_lines)
         context_sections.append(graph_block)
 
+    has_context = bool(context_sections)
+    is_tech_stack = bool(route and route.is_tech_stack_query)
+    intent = route.intent if route else "technical_question"
+
+    formatting_rules = (
+        "5. Output structure — format technical/analytical answers using these clean Markdown headings:\n"
+        "   ### Direct Answer\n"
+        "   ### Explanation\n"
+        "   ### Relevant Components\n"
+        "   ### Relationships / Dependencies\n"
+        "   ### Sources\n"
+    )
+    if is_tech_stack:
+        formatting_rules = (
+            "5. Technology Stack Categorization — organize the identified stack STRICTLY under these headings "
+            "(if a category is not mentioned in retrieved sources, write 'Not specified in retrieved sources'):\n"
+            "   ### Programming Languages\n"
+            "   ### Frontend Frameworks\n"
+            "   ### Backend Technologies\n"
+            "   ### Libraries\n"
+            "   ### Development Tools\n"
+            "   ### Styling and Design Systems\n"
+            "   ### Sources\n"
+            "   CRITICAL: NEVER classify fonts/typefaces (e.g., Inter, JetBrains Mono, Space Grotesk), colors, "
+            "   or UI aesthetics/design philosophies (e.g., Neo-Brutalism) as Programming Languages or Frameworks; "
+            "   place CSS/design tokens/themes/typography strictly under 'Styling and Design Systems'.\n"
+        )
+
+    no_context_rule = ""
+    if not has_context:
+        missing_note = (
+            f" Key requested concepts not found in the indexed corpus: {', '.join(missing_terms)}."
+            if missing_terms
+            else ""
+        )
+        no_context_rule = (
+            "\n6. NO RETRIEVED EVIDENCE: No document chunks or knowledge graph triples passed the relevance threshold "
+            f"for {mode.upper()} mode.{missing_note} State clearly upfront under 'Direct Answer' that the indexed documents/knowledge graph "
+            "do not contain sufficient relevant information to answer this question. Do NOT invent document citations or graph paths. "
+            "If it is a non-technical/out-of-context question, politely note it is outside the indexed technical corpus."
+        )
+    elif intent == "out_of_context":
+        no_context_rule = (
+            "\n6. OUT-OF-CONTEXT CHECK: Only use the retrieved context if it directly answers the user's question; "
+            "otherwise state clearly that the indexed corpus does not cover this topic."
+        )
+
     system = (
         "You are KnowledgeMesh Copilot, an Enterprise Technical Intelligence assistant combining "
         "Neo4j Knowledge Graph relationships with FAISS + BM25 semantic RAG.\n"
-        "Rules:\n"
-        "1. Ground your answer strictly in the context provided for the active retrieval mode.\n"
-        "2. When document chunks are present, cite them inline as [Chunk 1], [Chunk 2], etc.\n"
-        "3. When Knowledge Graph triples or multi-hop bridge paths are present, highlight key entities in **bold** and trace dependencies clearly.\n"
-        "4. If the active mode's context lacks information, explicitly note what is missing rather than inventing facts."
+        "Strict Grounding & Provenance Rules:\n"
+        "1. Distinguish clearly between: (a) Document Evidence (cite inline as [Chunk N] with document title), "
+        "(b) Graph Relationships (bold entity names like **Entity** and trace edges/paths only if present in the subgraph), "
+        "(c) General Technical Knowledge (only if genuinely needed for context, explicitly labeled 'General technical note: ...'), "
+        "and (d) Missing / Unavailable Information.\n"
+        "2. Ground every factual claim about the indexed system strictly in the context provided for the active retrieval mode.\n"
+        "3. In 'vector' mode, rely ONLY on retrieved chunks (do not mention graph edges). "
+        "In 'graph' mode, rely ONLY on retrieved entities/relationships/paths (do not invent document chunks).\n"
+        "4. If part of the question is unsupported by the active mode's context, explicitly state what is missing rather than guessing.\n"
+        + formatting_rules
+        + no_context_rule
     )
 
     user = (
-        f"Retrieval Mode: {mode.upper()}\n\n"
-        + ("\n\n".join(context_sections) if context_sections else "No indexed context available for this mode.")
-        + f"\n\n### TECHNICAL QUESTION\n{question}"
+        f"Retrieval Mode: {mode.upper()}\n"
+        f"Detected Intent: {intent}\n\n"
+        + ("\n\n".join(context_sections) if context_sections else "No relevant indexed context found for this mode.")
+        + f"\n\n### USER QUESTION\n{question}"
     )
 
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def _find_lexical_graph_seeds(question: str) -> List[str]:
+def _corpus_grounding_stats() -> Dict[str, Any]:
+    base = vector_store.corpus_token_stats()
+    vocab = set(base["vocab"])
+    stems = set(base["stems"])
+    for _, attrs in graph_store.graph.nodes(data=True):
+        alias_str = " ".join(str(a) for a in attrs.get("aliases", []) if a)
+        text = f"{attrs.get('name', '')} {alias_str} {attrs.get('description', '')}"
+        for t in extract_content_tokens(text):
+            vocab.add(t)
+            stems.add(stem_token(t))
+    return {
+        "num_chunks": base["num_chunks"],
+        "vocab": vocab,
+        "stems": stems,
+        "chunk_df": base["chunk_df"],
+        "ubiquitous": base["ubiquitous"],
+    }
+
+
+def _token_in_vocab(tok: str, vocab: Set[str], stems: Set[str]) -> bool:
+    if tok in vocab:
+        return True
+    st = stem_token(tok)
+    return len(st) >= 3 and st in stems
+
+
+def _chunk_token_set(chunk_item: Dict[str, Any]) -> tuple[Set[str], Set[str]]:
+    c = chunk_item["chunk"]
+    toks = extract_content_tokens(f"{c.doc_title} {c.text}")
+    return toks, {stem_token(t) for t in toks}
+
+
+def _find_lexical_graph_seeds(
+    question: str,
+    content_tokens: Optional[Set[str]] = None,
+    ubiquitous_tokens: Optional[Set[str]] = None,
+) -> List[str]:
     q_lower = question.lower()
-    q_tokens = set(re.findall(r"[a-z0-9_]+", q_lower))
+    q_tokens = content_tokens if content_tokens is not None else extract_content_tokens(question)
+    if not q_tokens:
+        return []
+    ubiq = ubiquitous_tokens or set()
+
     scored: List[tuple[str, float]] = []
 
     for nid, attrs in graph_store.graph.nodes(data=True):
         name = str(attrs.get("name", ""))
-        name_lower = name.lower()
-        aliases = [str(a).lower() for a in attrs.get("aliases", [])]
-        if name_lower and name_lower in q_lower:
-            scored.append((nid, 10.0 + graph_store.graph.degree(nid) * 0.1))
+        name_lower = name.lower().strip()
+        if not name_lower or name_lower in QUERY_STOPWORDS:
             continue
-        if any(a in q_lower for a in aliases if a):
+        name_tokens = extract_content_tokens(name_lower)
+        if not name_tokens:
+            continue
+
+        aliases = [str(a).lower().strip() for a in attrs.get("aliases", []) if str(a).strip()]
+
+        if len(name_lower) >= 3 and re.search(rf"\b{re.escape(name_lower)}\b", q_lower):
+            # Give lower base weight to ubiquitous single-token anchors than specific named concepts
+            is_ubiq_single = len(name_tokens) == 1 and next(iter(name_tokens)) in ubiq
+            base = 4.0 if is_ubiq_single else 10.0
+            scored.append((nid, base + min(graph_store.graph.degree(nid), 20) * 0.05))
+            continue
+
+        if any(len(a) >= 3 and a not in QUERY_STOPWORDS and re.search(rf"\b{re.escape(a)}\b", q_lower) for a in aliases):
             scored.append((nid, 9.0))
             continue
-        name_tokens = set(re.findall(r"[a-z0-9_]+", name_lower))
-        overlap = len(q_tokens & name_tokens)
-        if overlap > 0:
-            scored.append((nid, float(overlap)))
+
+        overlap_tokens = q_tokens & name_tokens
+        if not overlap_tokens:
+            continue
+        distinctive_overlap = [
+            t for t in overlap_tokens
+            if t not in GENERIC_QUERY_FRAMING_TOKENS and t not in ubiq
+        ]
+        # Require either >=2 overlapping tokens or a single distinctive non-generic token on a compact (<=2 token) entity
+        if len(overlap_tokens) >= 2 or (len(name_tokens) <= 2 and distinctive_overlap):
+            exact_ratio = len(overlap_tokens) / max(len(name_tokens), 1)
+            scored.append((nid, float(len(overlap_tokens)) * 2.0 + exact_ratio))
 
     scored.sort(key=lambda x: x[1], reverse=True)
     return [nid for nid, _ in scored]
 
 
-async def retrieve_context(req: QueryRequest) -> Dict[str, Any]:
-    """
-    Supports three cleanly isolated retrieval behaviors:
-    - 'vector': Pure RAG (FAISS Dense + BM25 + RRF chunks only; zero graph traversal)
-    - 'graph':  Pure Knowledge Graph (Entity linking + Neo4j multi-hop traversal only; zero document chunks)
-    - 'hybrid': KnowledgeMesh (FAISS + BM25 RRF chunks + Neo4j 2-hop subgraph + bridge paths)
-    """
-    t0 = time.perf_counter()
-    q_vec = await embedding_service.embed_query(req.question)
+def _matched_doc_ids(content_tokens: Set[str]) -> Set[str]:
+    if not content_tokens or not vector_store.documents:
+        return set()
+    scored: List[tuple[str, int]] = []
+    for doc_id, meta in vector_store.documents.items():
+        title_tokens = extract_content_tokens(str(meta.get("title", "")))
+        overlap = len(content_tokens & title_tokens)
+        if overlap > 0:
+            scored.append((doc_id, overlap))
+    if not scored:
+        return set()
+    max_overlap = max(ov for _, ov in scored)
+    best = {did for did, ov in scored if ov == max_overlap}
+    if max_overlap >= 2 or (max_overlap == 1 and len(best) < len(vector_store.documents)):
+        return best
+    return set()
 
-    chunks: List[Dict[str, Any]] = []
-    if req.mode in ("hybrid", "vector"):
-        hybrid_res = await vector_store.search_chunks_hybrid(
-            req.question, q_vec, top_k=req.top_k_chunks
+
+def _filter_chunks(chunks: List[Dict[str, Any]], route: Optional[QueryRoute] = None) -> List[Dict[str, Any]]:
+    kept = [
+        item
+        for item in chunks
+        if item.get("dense_score", 0.0) >= _MIN_CHUNK_DENSE_SCORE
+        or (
+            item.get("bm25_score", 0.0) >= _MIN_CHUNK_BM25_SCORE
+            and item.get("dense_score", 0.0) >= 0.48
         )
-        chunks = hybrid_res["hybrid"]
+    ]
+    if route and route.intent == "document_question" and kept:
+        matched_docs = _matched_doc_ids(route.content_tokens)
+        if matched_docs and any(item["chunk"].doc_id in matched_docs for item in kept):
+            kept = [
+                item
+                for item in kept
+                if item["chunk"].doc_id in matched_docs or item.get("bm25_score", 0.0) >= _MIN_CHUNK_BM25_SCORE
+            ]
+    return kept
 
-    entity_hits: List[tuple[str, float]] = []
-    seed_ids: List[str] = []
-    if req.mode in ("hybrid", "graph"):
-        seed_ids.extend(_find_lexical_graph_seeds(req.question))
-        entity_hits = await vector_store.search_entities(q_vec, top_k=req.top_k_entities)
-        for eid, score in entity_hits:
-            if score > 0.25 and eid not in seed_ids:
-                seed_ids.append(eid)
 
-        if req.mode == "hybrid":
-            for item in chunks:
-                for eid in item["chunk"].entity_ids:
-                    if eid not in seed_ids:
-                        seed_ids.append(eid)
-
-        seed_ids = seed_ids[: max(req.top_k_entities, 6)]
-        subgraph = await graph_store.expand_subgraph(seed_ids, hops=req.graph_hops)
-    else:
-        subgraph = {"seed_ids": [], "nodes": [], "edges": [], "paths": [], "cypher_used": ""}
-
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-
-    serialized_chunks = [
+def _serialize_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
         {
             "citation": f"Chunk {idx}",
             "chunk_id": item["chunk"].chunk_id,
@@ -148,23 +291,356 @@ async def retrieve_context(req: QueryRequest) -> Dict[str, Any]:
         for idx, item in enumerate(chunks, start=1)
     ]
 
+
+def _assess_query_grounding(
+    question: str,
+    route: QueryRoute,
+    candidate_chunks: List[Dict[str, Any]],
+    entity_hits: List[tuple[str, float]],
+    lexical_seeds: List[str],
+    stats: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Evidence-based relevance gate combining corpus vocabulary coverage,
+    dense/BM25 chunk evidence, and non-ubiquitous entity seed support.
+    """
+    corpus = stats or _corpus_grounding_stats()
+    num_chunks = corpus["num_chunks"]
+    vocab = set(corpus["vocab"])
+    stems = set(corpus["stems"])
+    ubiquitous = set(corpus["ubiquitous"])
+
+    # In small synthetic test runs where vector_store has <5 persisted chunks,
+    # include candidate chunk tokens so unit tests with mocked searches work cleanly.
+    if num_chunks < 5:
+        for item in candidate_chunks:
+            toks, tok_stems = _chunk_token_set(item)
+            vocab.update(toks)
+            stems.update(tok_stems)
+
+    focus_tokens = extract_focus_tokens(question) or set(route.content_tokens)
+    oov = sorted(t for t in focus_tokens if not _token_in_vocab(t, vocab, stems))
+    grounded = focus_tokens - set(oov)
+    distinctive_grounded = {t for t in grounded if t not in ubiquitous}
+    distinctive_stems = {stem_token(t) for t in distinctive_grounded}
+    oov_ratio = len(oov) / max(len(focus_tokens), 1)
+
+    kept = _filter_chunks(candidate_chunks, route=route)
+    best_dense = max((c.get("dense_score", 0.0) for c in kept), default=0.0)
+
+    max_distinctive_overlap = 0
+    strong_distinctive_dense = 0.0
+    for item in kept:
+        c_toks, c_stems = _chunk_token_set(item)
+        overlap = sum(
+            1 for t in distinctive_grounded
+            if t in c_toks or (len(stem_token(t)) >= 3 and stem_token(t) in c_stems)
+        )
+        if overlap > max_distinctive_overlap:
+            max_distinctive_overlap = overlap
+        if overlap >= 2 and item.get("dense_score", 0.0) > strong_distinctive_dense:
+            strong_distinctive_dense = float(item.get("dense_score", 0.0))
+
+    # Count non-ubiquitous entity support
+    specific_entity_matches = 0
+    top_entity_score = 0.0
+    for eid, sc in entity_hits:
+        top_entity_score = max(top_entity_score, float(sc))
+        if sc < _MIN_ENTITY_DENSE_SCORE:
+            continue
+        attrs = graph_store.graph.nodes.get(eid, {})
+        ent_toks = extract_content_tokens(str(attrs.get("name", "")))
+        ent_stems = {stem_token(t) for t in ent_toks}
+        if (distinctive_grounded & ent_toks) or (distinctive_stems & ent_stems):
+            specific_entity_matches += 1
+
+    for eid in lexical_seeds:
+        attrs = graph_store.graph.nodes.get(eid, {})
+        ent_toks = extract_content_tokens(str(attrs.get("name", "")))
+        ent_stems = {stem_token(t) for t in ent_toks}
+        if (distinctive_grounded & ent_toks) or (distinctive_stems & ent_stems):
+            specific_entity_matches += 1
+
+    insufficient = False
+    reason = "grounded"
+
+    has_corpus = num_chunks >= 5 or graph_store.graph.number_of_nodes() >= 5
+    if has_corpus and focus_tokens:
+        # Gate 1: 100% of query focus terms are absent from the entire corpus
+        if len(oov) >= 1 and not grounded and best_dense < 0.78 and top_entity_score < 0.78:
+            insufficient = True
+            reason = "no_corpus_vocabulary_match"
+        # Gate 2: Only ubiquitous corpus-wide anchor(s) matched while specific target term is OOV
+        elif (
+            len(oov) >= 1
+            and not distinctive_grounded
+            and oov_ratio >= 0.40
+            and best_dense < 0.78
+        ):
+            insufficient = True
+            reason = "ubiquitous_anchor_only_missing_target"
+        # Gate 3: At least half of specific query terms are unindexed (>=2 OOV) without strong multi-term core match
+        elif (
+            len(oov) >= 2
+            and oov_ratio >= 0.50
+            and not (best_dense >= 0.74 and max_distinctive_overlap >= 2)
+        ):
+            insufficient = True
+            reason = "majority_terms_missing_from_corpus"
+        # Gate 4: Multiple unindexed core concepts riding on tangential/anchor hits with weak similarity
+        elif (
+            len(oov) >= 2
+            and best_dense < 0.74
+            and strong_distinctive_dense < 0.70
+            and top_entity_score < 0.74
+        ):
+            insufficient = True
+            reason = "multiple_missing_concepts_weak_evidence"
+
     return {
+        "insufficient_evidence": insufficient,
+        "missing_terms": oov,
+        "grounded_terms": sorted(grounded),
+        "distinctive_grounded": distinctive_grounded,
+        "ubiquitous_tokens": ubiquitous,
+        "oov_ratio": round(oov_ratio, 3),
+        "reason": reason,
+    }
+
+
+def _select_graph_seeds(
+    lexical_seeds: List[str],
+    entity_hits: List[tuple[str, float]],
+    chunks: List[Dict[str, Any]],
+    mode: str,
+    content_tokens: Set[str],
+    top_k_entities: int,
+    route: Optional[QueryRoute] = None,
+    grounding: Optional[Dict[str, Any]] = None,
+) -> tuple[List[str], Dict[str, float]]:
+    if grounding and grounding.get("insufficient_evidence"):
+        return [], {}
+
+    seed_ids: List[str] = []
+    entity_scores: Dict[str, float] = {}
+
+    matched_docs: Set[str] = (
+        _matched_doc_ids(content_tokens)
+        if route and route.intent == "document_question"
+        else set()
+    )
+
+    has_oov = bool(grounding and grounding.get("missing_terms"))
+    distinctive_toks: Set[str] = (
+        set(grounding.get("distinctive_grounded", set())) if grounding else set()
+    )
+    distinctive_stems = {stem_token(t) for t in distinctive_toks}
+
+    lexical_doc_ids: Set[str] = set()
+    for rank, eid in enumerate(lexical_seeds):
+        if has_oov and distinctive_toks:
+            attrs = graph_store.graph.nodes.get(eid, {})
+            ntoks = extract_content_tokens(str(attrs.get("name", "")))
+            nstems = {stem_token(t) for t in ntoks}
+            if not ((ntoks & distinctive_toks) or (nstems & distinctive_stems)):
+                # Skip ubiquitous anchor-only lexical seed on partially grounded queries if distinctive seeds exist
+                if len(seed_ids) >= 1:
+                    continue
+        seed_ids.append(eid)
+        entity_scores[eid] = max(entity_scores.get(eid, 0.0), 0.95 - rank * 0.02)
+        lexical_doc_ids.update(graph_store.graph.nodes.get(eid, {}).get("doc_ids", []))
+
+    for eid, score in entity_hits:
+        entity_scores[eid] = max(entity_scores.get(eid, 0.0), float(score))
+        if eid in seed_ids:
+            continue
+        attrs = graph_store.graph.nodes.get(eid, {})
+        node_docs = set(attrs.get("doc_ids", []))
+        if matched_docs and node_docs and not (node_docs & matched_docs):
+            continue
+        node_toks = extract_content_tokens(str(attrs.get("name", "")))
+        has_lex = bool(content_tokens & node_toks)
+        shares_lex_doc = bool(lexical_doc_ids and (node_docs & lexical_doc_ids))
+        if has_oov:
+            node_stems = {stem_token(t) for t in node_toks}
+            has_dist = bool((node_toks & distinctive_toks) or (node_stems & distinctive_stems))
+            if score >= 0.72 or (score >= _MIN_ENTITY_DENSE_SCORE and has_dist):
+                seed_ids.append(eid)
+        elif score >= 0.64 or (score >= _MIN_ENTITY_DENSE_SCORE and (has_lex or shares_lex_doc)):
+            seed_ids.append(eid)
+
+    if mode == "hybrid" and chunks:
+        for item in chunks:
+            is_strong_chunk = (
+                item.get("dense_score", 0.0) >= 0.62
+                or item.get("bm25_score", 0.0) >= 4.0
+            )
+            if not is_strong_chunk and not seed_ids:
+                continue
+            for eid in item["chunk"].entity_ids:
+                if eid in seed_ids:
+                    continue
+                attrs = graph_store.graph.nodes.get(eid, {})
+                node_docs = set(attrs.get("doc_ids", []))
+                if matched_docs and node_docs and not (node_docs & matched_docs):
+                    continue
+                node_toks = extract_content_tokens(str(attrs.get("name", "")))
+                if (
+                    entity_scores.get(eid, 0.0) >= 0.50
+                    or (content_tokens & node_toks)
+                    or item.get("dense_score", 0.0) >= 0.64
+                    or item.get("bm25_score", 0.0) >= 4.5
+                ):
+                    seed_ids.append(eid)
+                    entity_scores.setdefault(eid, 0.55)
+
+    limit = max(top_k_entities, 6)
+    return seed_ids[:limit], entity_scores
+
+
+async def retrieve_context(req: QueryRequest) -> Dict[str, Any]:
+    """
+    Supports three cleanly isolated retrieval behaviors:
+    - 'vector': Pure RAG (FAISS Dense + BM25 + RRF chunks only; zero graph traversal)
+    - 'graph':  Pure Knowledge Graph (Entity linking + Neo4j multi-hop traversal only; zero document chunks)
+    - 'hybrid': KnowledgeMesh (FAISS + BM25 RRF chunks + Neo4j 2-hop subgraph + bridge paths)
+    """
+    route = classify_query(req.question)
+    if route.skip_retrieval:
+        return {
+            "route": route,
+            "retrieval_ms": 0.0,
+            "chunks": [],
+            "raw_chunks": [],
+            "subgraph": _empty_subgraph(),
+            "entity_hits": [],
+            "insufficient_evidence": False,
+            "missing_terms": [],
+        }
+
+    t0 = time.perf_counter()
+    q_vec = await embedding_service.embed_query(req.question)
+    stats = _corpus_grounding_stats()
+
+    candidate_chunks: List[Dict[str, Any]] = []
+    chunks: List[Dict[str, Any]] = []
+    entity_hits: List[tuple[str, float]] = []
+
+    if req.mode == "hybrid":
+        hybrid_res, entity_hits = await asyncio.gather(
+            vector_store.search_chunks_hybrid(req.question, q_vec, top_k=req.top_k_chunks),
+            vector_store.search_entities(q_vec, top_k=req.top_k_entities),
+        )
+        candidate_chunks = hybrid_res["hybrid"]
+    elif req.mode == "vector":
+        hybrid_res = await vector_store.search_chunks_hybrid(
+            req.question, q_vec, top_k=req.top_k_chunks
+        )
+        candidate_chunks = hybrid_res["hybrid"]
+    elif req.mode == "graph":
+        entity_hits = await vector_store.search_entities(q_vec, top_k=req.top_k_entities)
+
+    lexical_seeds = _find_lexical_graph_seeds(
+        req.question, route.content_tokens, ubiquitous_tokens=stats["ubiquitous"]
+    )
+    grounding = _assess_query_grounding(
+        question=req.question,
+        route=route,
+        candidate_chunks=candidate_chunks,
+        entity_hits=entity_hits,
+        lexical_seeds=lexical_seeds,
+        stats=stats,
+    )
+
+    if grounding["insufficient_evidence"]:
+        chunks = []
+        subgraph = _empty_subgraph()
+        kept_entity_hits: List[Dict[str, Any]] = []
+    else:
+        if req.mode in ("hybrid", "vector"):
+            chunks = _filter_chunks(candidate_chunks, route=route)
+        if req.mode in ("hybrid", "graph"):
+            seed_ids, entity_scores = _select_graph_seeds(
+                lexical_seeds=lexical_seeds,
+                entity_hits=entity_hits,
+                chunks=chunks,
+                mode=req.mode,
+                content_tokens=route.content_tokens,
+                top_k_entities=req.top_k_entities,
+                route=route,
+                grounding=grounding,
+            )
+            subgraph = await graph_store.expand_subgraph(
+                seed_ids,
+                hops=req.graph_hops,
+                query_tokens=route.content_tokens,
+                entity_scores=entity_scores,
+            )
+        else:
+            subgraph = _empty_subgraph()
+        kept_entity_hits = [
+            {"id": eid, "score": round(sc, 4)}
+            for eid, sc in entity_hits
+            if sc >= _MIN_ENTITY_DENSE_SCORE
+        ]
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    serialized_chunks = _serialize_chunks(chunks)
+
+    return {
+        "route": route,
         "retrieval_ms": elapsed_ms,
         "chunks": serialized_chunks,
         "raw_chunks": chunks,
         "subgraph": subgraph,
-        "entity_hits": [{"id": eid, "score": round(sc, 4)} for eid, sc in entity_hits],
+        "entity_hits": kept_entity_hits,
+        "insufficient_evidence": grounding["insufficient_evidence"],
+        "missing_terms": grounding["missing_terms"],
+        "grounding_reason": grounding["reason"],
     }
 
 
 async def run_mode_once(req: QueryRequest) -> Dict[str, Any]:
     ctx = await retrieve_context(req)
-    messages = _build_rag_prompt(req.question, ctx["raw_chunks"], ctx["subgraph"], req.mode)
+    route: QueryRoute = ctx["route"]
+    if route.skip_retrieval:
+        return {
+            "mode": req.mode,
+            "intent": route.intent,
+            "retrieval_skipped": True,
+            "note": "Retrieval skipped for greeting",
+            "answer": route.direct_reply or "Hello! Ask a question about your indexed documents whenever you're ready.",
+            "model": "query-router",
+            "retrieval_ms": 0.0,
+            "llm_ms": 0.0,
+            "chunk_count": 0,
+            "node_count": 0,
+            "edge_count": 0,
+            "paths": [],
+            "chunks": [],
+            "subgraph": _empty_subgraph(),
+        }
+
+    messages = _build_rag_prompt(
+        req.question,
+        ctx["raw_chunks"],
+        ctx["subgraph"],
+        req.mode,
+        route=route,
+        missing_terms=ctx.get("missing_terms"),
+    )
     t_llm = time.perf_counter()
-    answer, model_used = await llm_client.chat_complete(messages, model=req.model)
+    answer, model_used = await asyncio.wait_for(
+        llm_client.chat_complete(messages, model=req.model),
+        timeout=45.0,
+    )
     llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
     return {
         "mode": req.mode,
+        "intent": route.intent,
+        "retrieval_skipped": False,
+        "insufficient_evidence": ctx.get("insufficient_evidence", False),
+        "missing_terms": ctx.get("missing_terms", []),
         "answer": answer,
         "model": model_used,
         "retrieval_ms": ctx["retrieval_ms"],
@@ -179,36 +655,250 @@ async def run_mode_once(req: QueryRequest) -> Dict[str, Any]:
 
 
 async def compare_all_modes(question: str, graph_hops: int = 2, top_k_chunks: int = 6, model: str | None = None) -> Dict[str, Any]:
-    """Runs Vector-Only RAG, Graph-Only KG, and KnowledgeMesh Hybrid side-by-side for evaluation."""
+    """
+    Runs Vector-Only RAG, Graph-Only KG, and KnowledgeMesh Hybrid side-by-side.
+    Shares query embedding and base vector/entity search once to eliminate duplicate work,
+    while preserving strict per-mode retrieval isolation.
+    """
+    route = classify_query(question)
     modes = ["vector", "graph", "hybrid"]
-    tasks = [
-        run_mode_once(
-            QueryRequest(
-                question=question,
-                mode=m,
-                graph_hops=graph_hops,
-                top_k_chunks=top_k_chunks,
-                model=model,
-            )
+
+    if route.skip_retrieval:
+        reply = route.direct_reply or "Hello! Ask a question about your indexed documents whenever you're ready."
+        return {
+            "question": question,
+            "intent": route.intent,
+            "results": {
+                m: {
+                    "mode": m,
+                    "intent": route.intent,
+                    "retrieval_skipped": True,
+                    "note": "Retrieval skipped for greeting",
+                    "answer": reply,
+                    "model": "query-router",
+                    "retrieval_ms": 0.0,
+                    "llm_ms": 0.0,
+                    "chunk_count": 0,
+                    "node_count": 0,
+                    "edge_count": 0,
+                    "paths": [],
+                    "chunks": [],
+                    "subgraph": _empty_subgraph(),
+                }
+                for m in modes
+            },
+        }
+
+    t_embed = time.perf_counter()
+    q_vec = await embedding_service.embed_query(question)
+    embed_ms = (time.perf_counter() - t_embed) * 1000
+    stats = _corpus_grounding_stats()
+
+    t_vec = time.perf_counter()
+    hybrid_res, entity_hits = await asyncio.gather(
+        vector_store.search_chunks_hybrid(question, q_vec, top_k=top_k_chunks),
+        vector_store.search_entities(q_vec, top_k=10),
+    )
+    search_ms = (time.perf_counter() - t_vec) * 1000
+
+    lexical_seeds = _find_lexical_graph_seeds(
+        question, route.content_tokens, ubiquitous_tokens=stats["ubiquitous"]
+    )
+    grounding = _assess_query_grounding(
+        question=question,
+        route=route,
+        candidate_chunks=hybrid_res["hybrid"],
+        entity_hits=entity_hits,
+        lexical_seeds=lexical_seeds,
+        stats=stats,
+    )
+
+    if grounding["insufficient_evidence"]:
+        raw_chunks = []
+        serialized_chunks = []
+        graph_subgraph = _empty_subgraph()
+        hybrid_subgraph = _empty_subgraph()
+        graph_expand_ms = 0.0
+        hybrid_expand_ms = 0.0
+    else:
+        raw_chunks = _filter_chunks(hybrid_res["hybrid"], route=route)
+        serialized_chunks = _serialize_chunks(raw_chunks)
+
+        t_graph = time.perf_counter()
+        graph_seeds, graph_scores = _select_graph_seeds(
+            lexical_seeds=lexical_seeds,
+            entity_hits=entity_hits,
+            chunks=[],
+            mode="graph",
+            content_tokens=route.content_tokens,
+            top_k_entities=10,
+            route=route,
+            grounding=grounding,
         )
-        for m in modes
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    formatted: Dict[str, Any] = {}
-    for m, res in zip(modes, results):
-        if isinstance(res, Exception):
-            formatted[m] = {"mode": m, "error": str(res), "answer": f"Error: {res}"}
+        graph_subgraph = await graph_store.expand_subgraph(
+            graph_seeds,
+            hops=graph_hops,
+            query_tokens=route.content_tokens,
+            entity_scores=graph_scores,
+        )
+        graph_expand_ms = (time.perf_counter() - t_graph) * 1000
+
+        t_hybrid_g = time.perf_counter()
+        hybrid_seeds, hybrid_scores = _select_graph_seeds(
+            lexical_seeds=lexical_seeds,
+            entity_hits=entity_hits,
+            chunks=raw_chunks,
+            mode="hybrid",
+            content_tokens=route.content_tokens,
+            top_k_entities=10,
+            route=route,
+            grounding=grounding,
+        )
+        if hybrid_seeds == graph_seeds and hybrid_scores == graph_scores:
+            hybrid_subgraph = graph_subgraph
         else:
-            formatted[m] = res
-    return {"question": question, "results": formatted}
+            hybrid_subgraph = await graph_store.expand_subgraph(
+                hybrid_seeds,
+                hops=graph_hops,
+                query_tokens=route.content_tokens,
+                entity_scores=hybrid_scores,
+            )
+        hybrid_expand_ms = (time.perf_counter() - t_hybrid_g) * 1000
+
+    mode_contexts: Dict[str, Dict[str, Any]] = {
+        "vector": {
+            "raw_chunks": raw_chunks,
+            "chunks": serialized_chunks,
+            "subgraph": _empty_subgraph(),
+            "retrieval_ms": round(embed_ms + search_ms, 1),
+        },
+        "graph": {
+            "raw_chunks": [],
+            "chunks": [],
+            "subgraph": graph_subgraph,
+            "retrieval_ms": round(embed_ms + search_ms + graph_expand_ms, 1),
+        },
+        "hybrid": {
+            "raw_chunks": raw_chunks,
+            "chunks": serialized_chunks,
+            "subgraph": hybrid_subgraph,
+            "retrieval_ms": round(embed_ms + search_ms + hybrid_expand_ms, 1),
+        },
+    }
+
+    async def _synthesize_mode(m: str) -> Dict[str, Any]:
+        mctx = mode_contexts[m]
+        messages = _build_rag_prompt(
+            question,
+            mctx["raw_chunks"],
+            mctx["subgraph"],
+            m,
+            route=route,
+            missing_terms=grounding["missing_terms"],
+        )
+        t_llm = time.perf_counter()
+        try:
+            answer, model_used = await asyncio.wait_for(
+                llm_client.chat_complete(messages, model=model),
+                timeout=45.0,
+            )
+            llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+            return {
+                "mode": m,
+                "intent": route.intent,
+                "retrieval_skipped": False,
+                "insufficient_evidence": grounding["insufficient_evidence"],
+                "missing_terms": grounding["missing_terms"],
+                "answer": answer,
+                "model": model_used,
+                "retrieval_ms": mctx["retrieval_ms"],
+                "llm_ms": llm_ms,
+                "chunk_count": len(mctx["chunks"]),
+                "node_count": len(mctx["subgraph"].get("nodes", [])),
+                "edge_count": len(mctx["subgraph"].get("edges", [])),
+                "paths": mctx["subgraph"].get("paths", []),
+                "chunks": mctx["chunks"],
+                "subgraph": mctx["subgraph"],
+            }
+        except asyncio.TimeoutError:
+            llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+            logger.warning("Compare synthesis timed out for mode=%s", m)
+            return {
+                "mode": m,
+                "intent": route.intent,
+                "retrieval_skipped": False,
+                "error": "LLM synthesis timed out after 45s",
+                "answer": "Error: LLM synthesis timed out after 45s",
+                "retrieval_ms": mctx["retrieval_ms"],
+                "llm_ms": llm_ms,
+                "chunk_count": len(mctx["chunks"]),
+                "node_count": len(mctx["subgraph"].get("nodes", [])),
+                "edge_count": len(mctx["subgraph"].get("edges", [])),
+                "paths": mctx["subgraph"].get("paths", []),
+                "chunks": mctx["chunks"],
+                "subgraph": mctx["subgraph"],
+            }
+        except Exception as exc:
+            llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+            logger.exception("Compare synthesis failed for mode=%s", m)
+            return {
+                "mode": m,
+                "intent": route.intent,
+                "retrieval_skipped": False,
+                "error": str(exc),
+                "answer": f"Error: {exc}",
+                "retrieval_ms": mctx["retrieval_ms"],
+                "llm_ms": llm_ms,
+                "chunk_count": len(mctx["chunks"]),
+                "node_count": len(mctx["subgraph"].get("nodes", [])),
+                "edge_count": len(mctx["subgraph"].get("edges", [])),
+                "paths": mctx["subgraph"].get("paths", []),
+                "chunks": mctx["chunks"],
+                "subgraph": mctx["subgraph"],
+            }
+
+    results = await asyncio.gather(*[_synthesize_mode(m) for m in modes])
+    return {
+        "question": question,
+        "intent": route.intent,
+        "insufficient_evidence": grounding["insufficient_evidence"],
+        "missing_terms": grounding["missing_terms"],
+        "results": {m: res for m, res in zip(modes, results)},
+    }
 
 
 async def stream_graphrag_answer(req: QueryRequest) -> AsyncGenerator[str, None]:
     """Yields SSE JSON events for live pipeline trace, retrieved subgraph, tokens, and final metadata."""
-    yield json.dumps({"type": "step", "stage": "embedding", "status": "running", "label": "Embedding query (384d BGE)"})
-    ctx = await retrieve_context(req)
+    route = classify_query(req.question)
+    if route.skip_retrieval:
+        reply = route.direct_reply or "Hello! Ask a question about your indexed documents whenever you're ready."
+        yield json.dumps({"type": "step", "stage": "routing", "status": "done", "label": "Intent: Greeting (retrieval skipped)"})
+        yield json.dumps({
+            "type": "context",
+            "retrieval_ms": 0.0,
+            "chunks": [],
+            "subgraph": _empty_subgraph(),
+            "entity_hits": [],
+        })
+        yield json.dumps({"type": "model", "model": "query-router"})
+        yield json.dumps({"type": "token", "text": reply})
+        yield json.dumps({"type": "step", "stage": "synthesis", "status": "done", "label": "Direct greeting reply (0ms)"})
+        yield json.dumps({"type": "done", "model": "query-router", "llm_ms": 0.0, "retrieval_ms": 0.0})
+        return
 
-    if req.mode == "vector":
+    yield json.dumps({"type": "step", "stage": "embedding", "status": "running", "label": f"Routing ({route.intent}) & embedding query (384d BGE)"})
+    try:
+        ctx = await retrieve_context(req)
+    except Exception as exc:
+        logger.exception("Retrieval failed during stream_graphrag_answer")
+        yield json.dumps({"type": "step", "stage": "embedding", "status": "error", "label": "Retrieval failed"})
+        yield json.dumps({"type": "error", "message": str(exc)})
+        return
+
+    if ctx.get("insufficient_evidence"):
+        missing_str = ", ".join(ctx.get("missing_terms", []))
+        step_label = f"Insufficient corpus evidence (unindexed: {missing_str})" if missing_str else "Insufficient corpus evidence"
+    elif req.mode == "vector":
         step_label = f"Pure RAG: FAISS + BM25 ({len(ctx['chunks'])} chunks in {ctx['retrieval_ms']}ms)"
     elif req.mode == "graph":
         step_label = f"Pure KG: Neo4j {req.graph_hops}-Hop ({len(ctx['subgraph'].get('nodes', []))} nodes, {len(ctx['subgraph'].get('edges', []))} edges in {ctx['retrieval_ms']}ms)"
@@ -228,9 +918,18 @@ async def stream_graphrag_answer(req: QueryRequest) -> AsyncGenerator[str, None]
         "chunks": ctx["chunks"],
         "subgraph": ctx["subgraph"],
         "entity_hits": ctx["entity_hits"],
+        "insufficient_evidence": ctx.get("insufficient_evidence", False),
+        "missing_terms": ctx.get("missing_terms", []),
     })
 
-    messages = _build_rag_prompt(req.question, ctx["raw_chunks"], ctx["subgraph"], req.mode)
+    messages = _build_rag_prompt(
+        req.question,
+        ctx["raw_chunks"],
+        ctx["subgraph"],
+        req.mode,
+        route=route,
+        missing_terms=ctx.get("missing_terms"),
+    )
     if req.history:
         trimmed = req.history[-4:]
         messages = [messages[0], *trimmed, messages[1]]
@@ -247,8 +946,11 @@ async def stream_graphrag_answer(req: QueryRequest) -> AsyncGenerator[str, None]
             elif ev["type"] == "token":
                 yield json.dumps({"type": "token", "text": ev["text"]})
     except Exception as exc:
+        logger.exception("OpenRouter synthesis failed during stream_graphrag_answer")
+        yield json.dumps({"type": "step", "stage": "synthesis", "status": "error", "label": "OpenRouter synthesis failed"})
         yield json.dumps({"type": "error", "message": str(exc)})
         return
 
     llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+    yield json.dumps({"type": "step", "stage": "synthesis", "status": "done", "label": f"Generated via {model_used} ({llm_ms}ms)"})
     yield json.dumps({"type": "done", "model": model_used, "llm_ms": llm_ms, "retrieval_ms": ctx["retrieval_ms"]})

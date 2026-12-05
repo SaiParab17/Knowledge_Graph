@@ -9,58 +9,80 @@ from typing import Any, Dict, List, Tuple
 
 import httpx
 from bs4 import BeautifulSoup
-from docx import Document as DocxDocument
 
 from app.models import ChunkRecord
+from app.services.docx_extractor import extract_docx_text
 from app.services.graph_store import graph_store
 from app.services.llm_client import llm_client
 from app.services.vector_store import vector_store
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_EXTENSIONS = {"pdf", "docx", "txt", "md", "markdown", "html", "htm", "json", "csv"}
+
 
 def parse_uploaded_bytes(filename: str, raw: bytes) -> Tuple[str, str]:
-    """Extract clean text from PDF, DOCX, HTML, MD, TXT, JSON, or CSV."""
-    lower = filename.lower()
-    if lower.endswith(".pdf"):
-        try:
-            import fitz
+    """Validate and extract clean text from PDF, DOCX, HTML, MD, TXT, JSON, or CSV."""
+    if not raw or len(raw) == 0:
+        raise ValueError("Uploaded file is empty (0 bytes).")
 
+    lower = filename.strip().lower()
+    if "." not in lower:
+        raise ValueError("File must have a valid extension (PDF, DOCX, MD, TXT, HTML, JSON, CSV).")
+
+    ext = lower.rsplit(".", 1)[-1]
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file type '.{ext}'. Supported formats: PDF, DOCX, MD, TXT, HTML, JSON, CSV."
+        )
+
+    if ext == "pdf":
+        import fitz
+
+        try:
             doc = fitz.open(stream=raw, filetype="pdf")
             pages = [page.get_text("text") for page in doc]
-            return "\n\n".join(pages).strip(), "pdf"
-        except Exception:
-            from pypdf import PdfReader
+            extracted = "\n\n".join(pages).strip()
+        except Exception as exc:
+            raise ValueError(f"Failed to parse PDF '{filename}': {exc}") from exc
+        if not extracted:
+            raise ValueError(f"PDF '{filename}' contains no extractable text.")
+        return extracted, "pdf"
 
-            reader = PdfReader(io.BytesIO(raw))
-            pages = [page.extract_text() or "" for page in reader.pages]
-            return "\n\n".join(pages).strip(), "pdf"
+    if ext == "docx":
+        extracted = extract_docx_text(raw, filename)
+        return extracted, "docx"
 
-    if lower.endswith(".docx"):
-        docx_doc = DocxDocument(io.BytesIO(raw))
-        paras = [p.text for p in docx_doc.paragraphs if p.text.strip()]
-        return "\n\n".join(paras).strip(), "docx"
-
-    if lower.endswith((".html", ".htm")):
+    if ext in ("html", "htm"):
         soup = BeautifulSoup(raw.decode("utf-8", errors="ignore"), "html.parser")
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
-        return soup.get_text(separator="\n").strip(), "html"
+        extracted = soup.get_text(separator="\n").strip()
+        if not extracted:
+            raise ValueError(f"HTML '{filename}' contains no extractable text.")
+        return extracted, "html"
 
-    ext = lower.rsplit(".", 1)[-1] if "." in lower else "txt"
-    return raw.decode("utf-8", errors="ignore").strip(), ext
+    # Markdown, TXT, JSON, CSV — strip UTF-8 BOM if present
+    text = raw.decode("utf-8-sig", errors="replace").strip()
+    if not text:
+        raise ValueError(f"File '{filename}' contains no readable text.")
+    normalized_ext = "md" if ext == "markdown" else ext
+    return text, normalized_ext
 
 
 async def fetch_url_text(url: str) -> Tuple[str, str]:
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        resp = await client.get(url, headers={"User-Agent": "NexusGraph-Ingestor/1.0"})
+        resp = await client.get(url, headers={"User-Agent": "KnowledgeMesh-Ingestor/1.0"})
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         title = (soup.title.string or url).strip() if soup.title else url
         for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
             tag.decompose()
         lines = [ln.strip() for ln in soup.get_text(separator="\n").splitlines() if len(ln.strip()) > 20]
-        return title, "\n\n".join(lines[:300])
+        extracted = "\n\n".join(lines[:300]).strip()
+        if len(extracted) < 20:
+            raise ValueError("Web page did not yield enough readable text.")
+        return title, extracted
 
 
 def semantic_chunk_text(text: str, chunk_size: int = 650, overlap: int = 100) -> List[str]:
@@ -124,27 +146,67 @@ async def ingest_document(
     precomputed_graph: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """
-    Full ingestion pipeline:
-    1. Semantic chunking
-    2. Batched LLM Knowledge Graph triple extraction (or precomputed seed triples)
-    3. Entity resolution + Neo4j / Graph Mirror MERGE
-    4. Dual FAISS indexing (Chunk embeddings + Entity embeddings) + BM25 rebuild
+    Ordered, fault-isolated ingestion pipeline:
+    1. Validation & Semantic Chunking
+    2. Embedding Generation (384d) & FAISS Chunk + BM25 Indexing (committed before graph step)
+    3. Entity & Relationship Extraction (LLM with non-destructive heuristic fallback on error)
+    4. Graph Persistence (Neo4j / NetworkX mirror) & Entity FAISS Indexing
+    5. Metadata & Chunk-Entity Linkage Persistence
     """
-    doc_id = hashlib.sha1(f"{title}:{len(text)}:{text[:120]}".encode("utf-8")).hexdigest()[:12]
-    raw_chunks = semantic_chunk_text(text, chunk_size=chunk_size, overlap=chunk_overlap)
+    cleaned = text.strip()
+    if len(cleaned) < 20:
+        raise ValueError("Document text is too short or empty (minimum 20 characters required).")
+
+    doc_id = hashlib.sha1(f"{title}:{len(cleaned)}:{cleaned[:120]}".encode("utf-8")).hexdigest()[:12]
+    raw_chunks = semantic_chunk_text(cleaned, chunk_size=chunk_size, overlap=chunk_overlap)
     if not raw_chunks:
         raise ValueError("Document produced zero readable chunks.")
 
+    chunk_records = [
+        ChunkRecord(
+            chunk_id=f"{doc_id}_c{idx}",
+            doc_id=doc_id,
+            doc_title=title,
+            chunk_index=idx,
+            text=c_text,
+            token_estimate=max(1, len(c_text) // 4),
+            entity_ids=[],
+        )
+        for idx, c_text in enumerate(raw_chunks)
+    ]
+
+    created_at = datetime.now(timezone.utc).isoformat()
+    initial_meta: Dict[str, Any] = {
+        "doc_id": doc_id,
+        "title": title,
+        "source_type": source_type,
+        "created_at": created_at,
+        "chunk_count": len(chunk_records),
+        "entity_count": 0,
+        "relation_count": 0,
+        "char_count": len(cleaned),
+        "extractor_model": "pending",
+        "vector_status": "indexed",
+        "graph_status": "pending",
+        "graph_error": None,
+    }
+
+    # Step 2: Embed & persist chunks in FAISS + BM25 first.
+    # If embedding fails, nothing is persisted to vector_store or graph_store.
+    await vector_store.add_chunks(chunk_records, initial_meta)
+
+    # Step 3: Extract Knowledge Graph triples independently so LLM errors never destroy indexed vectors.
     all_entities: List[Dict[str, Any]] = []
     all_relations: List[Dict[str, Any]] = []
     model_used = "heuristic"
+    graph_status = "indexed"
+    graph_error: str | None = None
 
     if precomputed_graph is not None:
         all_entities = precomputed_graph.get("entities", [])
         all_relations = precomputed_graph.get("relations", [])
         model_used = "curated-seed"
     elif extract_with_llm:
-        # Batch chunks into ~4500-char windows to minimize OpenRouter API requests
         batch = ""
         batches: List[str] = []
         for c in raw_chunks:
@@ -156,64 +218,75 @@ async def ingest_document(
         if batch:
             batches.append(batch)
 
-        for b in batches[:4]:  # Cap batches per document to stay respectful of free-tier rate limits
+        llm_errors: List[str] = []
+        llm_succeeded = False
+        for b in batches[:6]:
             try:
                 extracted, model_used = await llm_client.extract_knowledge_graph(b, title)
                 all_entities.extend(extracted.get("entities", []))
                 all_relations.extend(extracted.get("relations", []))
+                llm_succeeded = True
             except Exception as exc:
-                logger.warning("LLM KG extraction failed (%s), using heuristic fallback", exc)
+                err_msg = str(exc)
+                logger.warning("LLM KG extraction failed for doc=%s (%s); using heuristic fallback", doc_id, err_msg)
+                llm_errors.append(err_msg)
                 fb = _heuristic_fallback_triples(b, title)
                 all_entities.extend(fb["entities"])
                 all_relations.extend(fb["relations"])
+
+        if llm_errors:
+            graph_error = llm_errors[0]
+            if llm_succeeded:
+                graph_status = "partial"
+            else:
+                graph_status = "fallback"
                 model_used = "heuristic-fallback"
     else:
-        fb = _heuristic_fallback_triples(text, title)
+        fb = _heuristic_fallback_triples(cleaned, title)
         all_entities = fb["entities"]
         all_relations = fb["relations"]
+        graph_status = "heuristic"
 
-    canonical_entities, new_nodes, new_edges = await graph_store.upsert_triples(
-        all_entities, all_relations, doc_id=doc_id
-    )
+    # Step 4: Graph persistence & entity FAISS indexing
+    new_nodes = 0
+    new_edges = 0
+    canonical_entities: List[Dict[str, str]] = []
+    try:
+        canonical_entities, new_nodes, new_edges = await graph_store.upsert_triples(
+            all_entities, all_relations, doc_id=doc_id
+        )
+        await vector_store.upsert_entities(canonical_entities)
+    except Exception as exc:
+        logger.exception("Graph/entity persistence failed for doc=%s: %s", doc_id, exc)
+        graph_status = "failed"
+        graph_error = str(exc)
 
-    # Link chunks to mentioned canonical entities
-    chunk_records: List[ChunkRecord] = []
-    for idx, c_text in enumerate(raw_chunks):
-        lower_c = c_text.lower()
-        linked_eids = [
+    # Step 5: Link chunks to canonical entities and update metadata
+    chunk_entity_map: Dict[str, List[str]] = {}
+    for cr in chunk_records:
+        lower_c = cr.text.lower()
+        chunk_entity_map[cr.chunk_id] = [
             e["id"]
             for e in canonical_entities
             if e["name"].lower() in lower_c
         ]
-        chunk_records.append(
-            ChunkRecord(
-                chunk_id=f"{doc_id}_c{idx}",
-                doc_id=doc_id,
-                doc_title=title,
-                chunk_index=idx,
-                text=c_text,
-                token_estimate=max(1, len(c_text) // 4),
-                entity_ids=linked_eids,
-            )
-        )
 
-    doc_meta = {
-        "doc_id": doc_id,
-        "title": title,
-        "source_type": source_type,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "chunk_count": len(chunk_records),
+    final_meta_updates = {
         "entity_count": len({e["id"] for e in canonical_entities}),
         "relation_count": len(all_relations),
-        "char_count": len(text),
         "extractor_model": model_used,
+        "vector_status": "indexed",
+        "graph_status": graph_status,
+        "graph_error": graph_error,
     }
-
-    await vector_store.add_chunks(chunk_records, doc_meta)
-    await vector_store.upsert_entities(canonical_entities)
+    await vector_store.update_document_entities(doc_id, chunk_entity_map, final_meta_updates)
 
     return {
-        **doc_meta,
+        **initial_meta,
+        **final_meta_updates,
+        "actual_chunk_count": len(chunk_records),
+        "vector_indexed": True,
         "new_graph_nodes": new_nodes,
         "new_graph_edges": new_edges,
+        "faiss_chunk_vectors": int(vector_store.chunk_index.ntotal),
     }

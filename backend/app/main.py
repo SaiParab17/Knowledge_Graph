@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, Dict
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await graph_store.connect_neo4j()
+    asyncio.create_task(embedding_service.warmup())
     yield
     await graph_store.close()
 
@@ -71,6 +73,7 @@ async def get_status() -> Dict[str, Any]:
             "error": graph_store.last_neo4j_error,
         },
         "vector_store": vector_store.stats(),
+        "embedding": embedding_service.status(),
         "graph_stats": {
             "nodes": graph_store.graph.number_of_nodes(),
             "edges": graph_store.graph.number_of_edges(),
@@ -81,6 +84,7 @@ async def get_status() -> Dict[str, Any]:
             "model_profiles": MODEL_PROFILES,
             "openrouter_key": key_info,
         },
+        "config_meta": settings.config_source_metadata(),
     }
 
 
@@ -109,12 +113,7 @@ async def get_node_details(node_id: str) -> Dict[str, Any]:
 
 @app.get("/api/documents")
 async def list_documents():
-    docs = sorted(
-        vector_store.documents.values(),
-        key=lambda d: d.get("created_at", ""),
-        reverse=True,
-    )
-    return {"documents": docs}
+    return {"documents": vector_store.get_documents()}
 
 
 @app.post("/api/ingest/text")
@@ -142,6 +141,8 @@ async def ingest_file_endpoint(
 ) -> Dict[str, Any]:
     try:
         raw = await file.read()
+        if len(raw) > 25 * 1024 * 1024:
+            raise ValueError("Uploaded file exceeds 25 MB limit.")
         text, ext = parse_uploaded_bytes(file.filename or "upload.txt", raw)
         if len(text.strip()) < 20:
             raise ValueError("Extracted file text is too short or empty.")
@@ -155,6 +156,7 @@ async def ingest_file_endpoint(
         )
         return {"status": "ingested", "document": res}
     except Exception as exc:
+        logger.exception("File ingestion failed for '%s': %s", file.filename, exc)
         raise HTTPException(status_code=400, detail=str(exc))
 
 
@@ -168,7 +170,7 @@ async def ingest_url_endpoint(req: IngestUrlRequest) -> Dict[str, Any]:
             source_type="url",
             chunk_size=req.chunk_size,
             chunk_overlap=req.chunk_overlap,
-            extract_with_llm=True,
+            extract_with_llm=req.extract_with_llm,
         )
         return {"status": "ingested", "document": res}
     except Exception as exc:
@@ -210,8 +212,11 @@ async def load_demo_preset(preset_id: str, use_llm: bool = False) -> Dict[str, A
 
 @app.delete("/api/documents/{doc_id}")
 async def delete_document(doc_id: str) -> Dict[str, Any]:
-    await vector_store.delete_document(doc_id)
+    exists = doc_id in vector_store.documents or any(c.doc_id == doc_id for c in vector_store.chunks)
+    if not exists:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
     await graph_store.delete_document(doc_id)
+    await vector_store.delete_document(doc_id, remaining_entities=graph_store.all_entities())
     return {"status": "deleted", "doc_id": doc_id}
 
 
@@ -224,22 +229,48 @@ async def reset_workspace() -> Dict[str, Any]:
 
 @app.post("/api/query")
 async def query_graphrag(req: QueryRequest) -> Dict[str, Any]:
-    ctx = await retrieve_context(req)
-    from app.services.rag_engine import _build_rag_prompt
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+    try:
+        ctx = await retrieve_context(req)
+        route = ctx["route"]
+        if route.skip_retrieval:
+            return {
+                "answer": route.direct_reply
+                or "Hello! Ask a question about your indexed documents whenever you're ready.",
+                "model": "query-router",
+                "intent": route.intent,
+                "retrieval_skipped": True,
+                "retrieval_ms": 0.0,
+                "chunks": [],
+                "subgraph": ctx["subgraph"],
+            }
 
-    messages = _build_rag_prompt(req.question, ctx["raw_chunks"], ctx["subgraph"], req.mode)
-    answer, model_used = await llm_client.chat_complete(messages, model=req.model)
-    return {
-        "answer": answer,
-        "model": model_used,
-        "retrieval_ms": ctx["retrieval_ms"],
-        "chunks": ctx["chunks"],
-        "subgraph": ctx["subgraph"],
-    }
+        from app.services.rag_engine import _build_rag_prompt
+
+        messages = _build_rag_prompt(req.question, ctx["raw_chunks"], ctx["subgraph"], req.mode, route=route)
+        answer, model_used = await llm_client.chat_complete(messages, model=req.model)
+        return {
+            "answer": answer,
+            "model": model_used,
+            "intent": route.intent,
+            "retrieval_skipped": False,
+            "retrieval_ms": ctx["retrieval_ms"],
+            "chunks": ctx["chunks"],
+            "subgraph": ctx["subgraph"],
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Query failed for mode=%s", req.mode)
+        raise HTTPException(status_code=500, detail=f"Query execution failed: {exc}") from exc
 
 
 @app.post("/api/query/stream")
 async def query_graphrag_stream(req: QueryRequest):
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
     async def event_gen():
         async for payload in stream_graphrag_answer(req):
             yield {"data": payload}
@@ -249,12 +280,23 @@ async def query_graphrag_stream(req: QueryRequest):
 
 @app.post("/api/compare")
 async def compare_modes_endpoint(req: QueryRequest) -> Dict[str, Any]:
-    return await compare_all_modes(
-        question=req.question,
-        graph_hops=req.graph_hops,
-        top_k_chunks=req.top_k_chunks,
-        model=req.model,
-    )
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+    logger.info("Compare retrieval started: question_len=%d hops=%d", len(req.question), req.graph_hops)
+    try:
+        res = await compare_all_modes(
+            question=req.question,
+            graph_hops=req.graph_hops,
+            top_k_chunks=req.top_k_chunks,
+            model=req.model,
+        )
+        logger.info("Compare retrieval finished: intent=%s", res.get("intent", "unknown"))
+        return res
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Compare endpoint failed")
+        raise HTTPException(status_code=500, detail=f"Compare retrieval failed: {exc}") from exc
 
 
 @app.post("/api/search/debug")
@@ -302,27 +344,76 @@ async def sync_neo4j() -> Dict[str, Any]:
 
 @app.post("/api/config")
 async def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
-    if req.openrouter_model:
-        settings.openrouter_model = req.openrouter_model
-    if req.embedding_provider in ("local", "openrouter"):
+    safe_updates: Dict[str, str] = {}
+    warnings: list[str] = []
+
+    if req.openrouter_model is not None:
+        cleaned_model = req.openrouter_model.strip()
+        if not cleaned_model or len(cleaned_model) > 120:
+            raise HTTPException(status_code=400, detail="Invalid OpenRouter model identifier.")
+        settings.openrouter_model = cleaned_model
+        settings.mark_override("openrouter_model")
+        safe_updates["openrouter_model"] = cleaned_model
+
+    if req.embedding_provider is not None:
+        if req.embedding_provider not in ("local", "openrouter"):
+            raise HTTPException(
+                status_code=400,
+                detail="embedding_provider must be 'local' or 'openrouter'.",
+            )
+        if req.embedding_provider != settings.embedding_provider and (
+            vector_store.chunk_index.ntotal > 0 or vector_store.entity_index.ntotal > 0
+        ):
+            warnings.append(
+                f"Existing FAISS indexes hold {vector_store.dim}d vectors; switching embedding provider may fail if new model dimensions differ."
+            )
         settings.embedding_provider = req.embedding_provider
+        settings.mark_override("embedding_provider")
+        safe_updates["embedding_provider"] = req.embedding_provider
+
     neo4j_reconnected = None
-    if req.neo4j_uri or req.neo4j_user or req.neo4j_password:
-        if req.neo4j_uri:
-            settings.neo4j_uri = req.neo4j_uri
-        if req.neo4j_user:
-            settings.neo4j_user = req.neo4j_user
-        if req.neo4j_password:
-            settings.neo4j_password = req.neo4j_password
+    if req.neo4j_uri is not None:
+        cleaned_uri = req.neo4j_uri.strip()
+        allowed_schemes = ("bolt://", "bolt+s://", "bolt+ssc://", "neo4j://", "neo4j+s://", "neo4j+ssc://")
+        if not cleaned_uri or not cleaned_uri.startswith(allowed_schemes):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid Neo4j URI. Expected bolt://, bolt+s://, neo4j://, or neo4j+s://.",
+            )
+        settings.neo4j_uri = cleaned_uri
+        settings.mark_override("neo4j_uri")
+        safe_updates["neo4j_uri"] = cleaned_uri
+
+    if req.neo4j_user is not None:
+        cleaned_user = req.neo4j_user.strip()
+        if not cleaned_user:
+            raise HTTPException(status_code=400, detail="Neo4j username cannot be empty.")
+        settings.neo4j_user = cleaned_user
+        settings.mark_override("neo4j_user")
+        safe_updates["neo4j_user"] = cleaned_user
+
+    if req.neo4j_password is not None and req.neo4j_password != "":
+        # Keep secrets strictly session-only in memory; never persisted to runtime_config.json
+        settings.neo4j_password = req.neo4j_password
+        settings.mark_override("neo4j_password")
+
+    if any(x is not None for x in (req.neo4j_uri, req.neo4j_user, req.neo4j_password)):
         settings.neo4j_database = None
         neo4j_reconnected = await graph_store.connect_neo4j()
 
+    if safe_updates:
+        settings.persist_non_secret_updates(safe_updates)
+
+    meta = settings.config_source_metadata()
     return {
         "status": "updated",
         "active_model": settings.openrouter_model,
         "embedding_provider": settings.embedding_provider,
         "neo4j_connected": graph_store.neo4j_connected if neo4j_reconnected is None else neo4j_reconnected,
         "neo4j_error": graph_store.last_neo4j_error,
+        "persisted_fields": meta["persisted_fields"],
+        "runtime_only_fields": meta["runtime_only_fields"],
+        "warning": " ".join(warnings) if warnings else None,
     }
 
 

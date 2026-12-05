@@ -1,57 +1,86 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  CheckCircle2,
   Database,
   FileText,
   Globe,
   Loader2,
-  Sparkles,
   Trash2,
   UploadCloud,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DemoPreset, DocumentMeta } from '../types';
+import type { DemoPreset, DocumentMeta, SystemStatus } from '../types';
 
 interface Props {
   documents: DocumentMeta[];
   presets: DemoPreset[];
+  status: SystemStatus | null;
   onRefresh: () => Promise<void>;
 }
 
-export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh }) => {
-  const [tab, setTab] = useState<'presets' | 'text' | 'file' | 'url'>('presets');
+type ProcessingState = 'idle' | 'processing' | 'indexed' | 'partial' | 'failed';
+
+export const IngestStudio: React.FC<Props> = ({ documents, presets, status, onRefresh }) => {
+  const [tab, setTab] = useState<'file' | 'text' | 'url' | 'presets'>('file');
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
   const [url, setUrl] = useState('');
   const [chunkSize, setChunkSize] = useState(650);
   const [extractWithLlm, setExtractWithLlm] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [procState, setProcState] = useState<ProcessingState>('idle');
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [confirmClearDemo, setConfirmClearDemo] = useState(false);
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const userDocs = useMemo(
+    () => documents.filter((d) => d.source_type !== 'demo'),
+    [documents],
+  );
+  const demoDocs = useMemo(
+    () => documents.filter((d) => d.source_type === 'demo'),
+    [documents],
+  );
+
+  const faissChunksCount = status?.vector_store.faiss_chunk_vectors ?? 0;
 
   const runAction = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
+    setProcState('processing');
     setStatusMsg(null);
     try {
       await fn();
       await onRefresh();
     } catch (err) {
-      setStatusMsg({
-        ok: false,
-        msg: err instanceof Error ? err.message : String(err),
-      });
+      setProcState('failed');
+      setStatusMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
     }
   };
 
-  const handleLoadPreset = (presetId: string, useLlm: boolean) =>
-    runAction(`preset:${presetId}`, async () => {
-      const res = await api.loadDemoPreset(presetId, useLlm);
-      setStatusMsg({
-        ok: true,
-        msg: `Loaded ${res.documents.length} interconnected documents into FAISS + Knowledge Graph!`,
-      });
+  const handleFiles = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    runAction('file', async () => {
+      const res = await api.ingestFile(file, chunkSize, 100, extractWithLlm);
+      const doc = res.document;
+      const hasGraphWarn =
+        doc.graph_status === 'fallback' || doc.graph_status === 'partial' || doc.graph_status === 'failed';
+      setProcState(hasGraphWarn ? 'partial' : 'indexed');
+      setStatusMsg(
+        hasGraphWarn
+          ? `Vectors indexed (${doc.chunk_count} chunks in FAISS). Graph extraction used fallback (${doc.graph_error || doc.extractor_model}).`
+          : `Indexed "${doc.title}" (${doc.chunk_count} chunks, ${doc.entity_count} entities).`,
+      );
     });
+  };
 
   const handleIngestText = (e: React.FormEvent) => {
     e.preventDefault();
@@ -64,12 +93,17 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
         chunk_overlap: 100,
         extract_with_llm: extractWithLlm,
       });
+      const doc = res.document;
+      const hasGraphWarn =
+        doc.graph_status === 'fallback' || doc.graph_status === 'partial' || doc.graph_status === 'failed';
       setTitle('');
       setText('');
-      setStatusMsg({
-        ok: true,
-        msg: `Indexed "${res.document.title}" (${res.document.chunk_count} chunks, ${res.document.entity_count} entities via ${res.document.extractor_model}).`,
-      });
+      setProcState(hasGraphWarn ? 'partial' : 'indexed');
+      setStatusMsg(
+        hasGraphWarn
+          ? `Vectors indexed (${doc.chunk_count} chunks in FAISS). Graph extraction used fallback (${doc.graph_error || doc.extractor_model}).`
+          : `Indexed "${doc.title}" (${doc.chunk_count} chunks, ${doc.entity_count} entities).`,
+      );
     });
   };
 
@@ -81,69 +115,162 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
         url: url.trim(),
         chunk_size: chunkSize,
         chunk_overlap: 100,
+        extract_with_llm: extractWithLlm,
       });
+      const doc = res.document;
+      const hasGraphWarn =
+        doc.graph_status === 'fallback' || doc.graph_status === 'partial' || doc.graph_status === 'failed';
       setUrl('');
-      setStatusMsg({
-        ok: true,
-        msg: `Scraped & indexed "${res.document.title}" (${res.document.chunk_count} chunks, ${res.document.entity_count} entities).`,
-      });
+      setProcState(hasGraphWarn ? 'partial' : 'indexed');
+      setStatusMsg(
+        hasGraphWarn
+          ? `Vectors indexed (${doc.chunk_count} chunks in FAISS). Graph extraction used fallback (${doc.graph_error || doc.extractor_model}).`
+          : `Indexed "${doc.title}" (${doc.chunk_count} chunks, ${doc.entity_count} entities).`,
+      );
     });
   };
 
-  const handleFiles = (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const file = files[0];
-    runAction('file', async () => {
-      const res = await api.ingestFile(file, chunkSize, 100, extractWithLlm);
-      setStatusMsg({
-        ok: true,
-        msg: `Parsed "${res.document.title}" (${res.document.chunk_count} chunks, ${res.document.entity_count} entities).`,
-      });
+  const handleLoadPreset = (presetId: string) =>
+    runAction(`preset:${presetId}`, async () => {
+      const res = await api.loadDemoPreset(presetId, false);
+      setProcState('indexed');
+      setStatusMsg(`Loaded ${res.documents.length} demo documents.`);
     });
+
+  const handleClearDemoData = () =>
+    runAction('clear-demo', async () => {
+      for (const d of demoDocs) {
+        await api.deleteDocument(d.doc_id);
+      }
+      setConfirmClearDemo(false);
+      setProcState('indexed');
+      setStatusMsg(`Removed ${demoDocs.length} demo document(s). User documents preserved.`);
+    });
+
+  const renderDocStatus = (doc: DocumentMeta) => {
+    const actualChunks = doc.actual_chunk_count ?? doc.chunk_count;
+    const vectorOk = doc.vector_indexed ?? (actualChunks > 0 && faissChunksCount > 0);
+    if (doc.chunk_count === 0) {
+      return (
+        <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+          Pending
+        </span>
+      );
+    }
+    if (!vectorOk) {
+      return (
+        <span
+          title="Metadata recorded, but chunk vectors are missing in FAISS"
+          className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
+        >
+          Failed (No Vectors)
+        </span>
+      );
+    }
+    if (doc.graph_status === 'failed') {
+      return (
+        <span
+          title={doc.graph_error || 'Graph extraction/indexing failed'}
+          className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
+        >
+          Vectors OK · Graph Failed
+        </span>
+      );
+    }
+    if (doc.graph_status === 'fallback' || doc.graph_status === 'partial') {
+      return (
+        <span
+          title={doc.graph_error || 'Graph extraction fell back to heuristics'}
+          className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700"
+        >
+          Vectors OK · Graph Fallback
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+        Indexed
+      </span>
+    );
   };
 
   return (
-    <div className="grid h-full grid-cols-1 gap-4 overflow-y-auto p-1 lg:grid-cols-12">
-      {/* Left Ingestion Controls */}
-      <div className="space-y-4 lg:col-span-7">
-        <div className="rounded-2xl glass-panel p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-display text-lg font-bold text-white">Knowledge Ingestion Studio</h2>
-              <p className="text-xs text-slate-400">
-                Chunk documents, embed with 384d BGE into FAISS, and extract Neo4j triples via OpenRouter.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 text-xs">
-              <label className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 text-slate-300 ring-1 ring-slate-800">
-                <input
-                  type="checkbox"
-                  checked={extractWithLlm}
-                  onChange={(e) => setExtractWithLlm(e.target.checked)}
-                  className="accent-cyan-400"
-                />
-                LLM Triple Extraction
-              </label>
-            </div>
+    <div className="mx-auto max-w-7xl space-y-5">
+      {/* Page Heading */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-[#172B4D]">Ingest Studio</h1>
+          <p className="mt-0.5 text-sm text-[#64748B]">
+            Document upload, URL ingestion, and corpus management
+          </p>
+        </div>
+
+        {/* Processing Status Indicator */}
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-[#64748B]">Status:</span>
+          {procState === 'idle' && (
+            <span className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1 font-medium text-[#64748B]">
+              Pending Input
+            </span>
+          )}
+          {procState === 'processing' && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-blue-200 bg-blue-50 px-2.5 py-1 font-medium text-[#2563EB]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Processing
+            </span>
+          )}
+          {procState === 'indexed' && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Indexed
+            </span>
+          )}
+          {procState === 'partial' && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-amber-200 bg-amber-50 px-2.5 py-1 font-medium text-amber-700">
+              <AlertCircle className="h-3.5 w-3.5" /> Indexed (Graph Fallback)
+            </span>
+          )}
+          {procState === 'failed' && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-rose-200 bg-rose-50 px-2.5 py-1 font-medium text-rose-700">
+              <AlertCircle className="h-3.5 w-3.5" /> Failed
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Main Grid */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left: Ingestion Controls */}
+        <div className="km-card p-5 lg:col-span-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+            <h2 className="text-sm font-semibold text-[#172B4D]">Add Knowledge Source</h2>
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[#475569]">
+              <input
+                type="checkbox"
+                checked={extractWithLlm}
+                onChange={(e) => setExtractWithLlm(e.target.checked)}
+                className="accent-[#2563EB]"
+              />
+              LLM Triple Extraction
+            </label>
           </div>
 
-          {/* Tabs */}
-          <div className="mt-4 flex flex-wrap gap-1.5 border-b border-slate-800 pb-3">
+          <div className="mt-3 flex flex-wrap gap-1.5">
             {[
-              { id: 'presets', label: '1-Click Datasets', icon: Sparkles },
-              { id: 'file', label: 'Upload PDF / DOCX / MD', icon: UploadCloud },
+              { id: 'file', label: 'Upload File', icon: UploadCloud },
               { id: 'text', label: 'Paste Text', icon: FileText },
               { id: 'url', label: 'Web URL', icon: Globe },
+              { id: 'presets', label: 'Demo Datasets', icon: Database },
             ].map((item) => {
               const Icon = item.icon;
+              const active = tab === item.id;
               return (
                 <button
                   key={item.id}
+                  type="button"
                   onClick={() => setTab(item.id as typeof tab)}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-                    tab === item.id
-                      ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/50'
-                      : 'bg-slate-900/70 text-slate-400 hover:text-white'
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                    active
+                      ? 'bg-[#2563EB] text-white'
+                      : 'border border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] hover:text-[#172B4D]'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -155,51 +282,19 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
 
           {statusMsg && (
             <div
-              className={`mt-4 rounded-xl px-3.5 py-2.5 text-xs ${
-                statusMsg.ok
-                  ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                  : 'border border-rose-500/30 bg-rose-500/10 text-rose-200'
+              className={`mt-3 rounded border px-3 py-2 text-xs ${
+                procState === 'failed'
+                  ? 'border-rose-200 bg-rose-50 text-rose-700'
+                  : procState === 'partial'
+                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-700'
               }`}
             >
-              {statusMsg.msg}
+              {statusMsg}
             </div>
           )}
 
-          {/* Tab Content */}
           <div className="mt-4">
-            {tab === 'presets' && (
-              <div className="space-y-3">
-                {presets.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex flex-col justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 sm:flex-row sm:items-center"
-                  >
-                    <div>
-                      <div className="font-display text-sm font-semibold text-white">{p.title}</div>
-                      <p className="mt-0.5 text-xs text-slate-400">{p.description}</p>
-                      <span className="mt-1.5 inline-block rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
-                        {p.doc_count} documents
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        disabled={Boolean(busy)}
-                        onClick={() => handleLoadPreset(p.id, false)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                      >
-                        {busy === `preset:${p.id}` ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Database className="h-3.5 w-3.5" />
-                        )}
-                        Instant Load
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
             {tab === 'file' && (
               <div
                 onDragOver={(e) => e.preventDefault()}
@@ -208,24 +303,26 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
                   handleFiles(e.dataTransfer.files);
                 }}
                 onClick={() => fileInputRef.current?.click()}
-                className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-700 bg-slate-900/40 p-10 text-center transition hover:border-cyan-400/60 hover:bg-slate-900/70"
+                className="flex cursor-pointer flex-col items-center justify-center rounded-md border-2 border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center transition hover:border-[#2563EB] hover:bg-[#EFF6FF]/40"
               >
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".pdf,.docx,.txt,.md,.html,.json,.csv"
+                  accept=".pdf,.docx,.txt,.md,.markdown,.html,.htm,.json,.csv"
                   onChange={(e) => handleFiles(e.target.files)}
                   className="hidden"
                 />
                 {busy === 'file' ? (
-                  <Loader2 className="h-8 w-8 animate-spin text-cyan-400" />
+                  <Loader2 className="h-7 w-7 animate-spin text-[#2563EB]" />
                 ) : (
-                  <UploadCloud className="h-8 w-8 text-cyan-400" />
+                  <UploadCloud className="h-7 w-7 text-[#2563EB]" />
                 )}
-                <div className="mt-3 font-display text-sm font-semibold text-white">
-                  {busy === 'file' ? 'Extracting & Embedding...' : 'Drop a file here or click to browse'}
+                <div className="mt-2.5 text-xs font-semibold text-[#172B4D]">
+                  {busy === 'file' ? 'Processing file...' : 'Drop a file here or click to browse'}
                 </div>
-                <p className="mt-1 text-xs text-slate-400">Supports PDF, DOCX, Markdown, TXT, HTML, JSON, CSV</p>
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Supported: PDF, DOCX, MD, TXT, HTML, JSON, CSV
+                </p>
               </div>
             )}
 
@@ -234,19 +331,19 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
                 <input
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Document Title (e.g., Quantum Computing Architecture)"
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2.5 text-xs text-white placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                  placeholder="Document title"
+                  className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#172B4D] placeholder-[#94A3B8] outline-none focus:border-[#2563EB]"
                 />
                 <textarea
-                  rows={7}
+                  rows={6}
                   value={text}
                   onChange={(e) => setText(e.target.value)}
-                  placeholder="Paste technical articles, research notes, system specs..."
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-xs text-white placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                  placeholder="Paste technical text..."
+                  className="w-full rounded-md border border-[#E2E8F0] bg-white p-3 text-xs text-[#172B4D] placeholder-[#94A3B8] outline-none focus:border-[#2563EB]"
                 />
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 text-xs text-slate-400">
-                    <span>Chunk Size:</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs text-[#64748B]">
+                    <span>Chunk size:</span>
                     <input
                       type="range"
                       min={300}
@@ -254,17 +351,17 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
                       step={50}
                       value={chunkSize}
                       onChange={(e) => setChunkSize(Number(e.target.value))}
-                      className="accent-cyan-400"
+                      className="accent-[#2563EB]"
                     />
-                    <span className="font-mono text-cyan-300">{chunkSize} chars</span>
+                    <span className="font-mono text-[#172B4D]">{chunkSize}</span>
                   </div>
                   <button
                     type="submit"
                     disabled={Boolean(busy) || !title.trim() || !text.trim()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-40"
                   >
                     {busy === 'text' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    Extract Graph &amp; Embed
+                    Ingest Text
                   </button>
                 </div>
               </form>
@@ -275,84 +372,269 @@ export const IngestStudio: React.FC<Props> = ({ documents, presets, onRefresh })
                 <input
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://en.wikipedia.org/wiki/Graph_database"
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2.5 text-xs text-white placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                  placeholder="https://example.com/documentation"
+                  className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#172B4D] placeholder-[#94A3B8] outline-none focus:border-[#2563EB]"
                 />
                 <button
                   type="submit"
                   disabled={Boolean(busy) || !url.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-40"
                 >
                   {busy === 'url' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Fetch Web Page &amp; Build Graph
+                  Fetch &amp; Index URL
                 </button>
               </form>
             )}
-          </div>
-        </div>
-      </div>
 
-      {/* Right Document Registry */}
-      <div className="lg:col-span-5">
-        <div className="flex h-full flex-col rounded-2xl glass-panel p-5">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="font-display text-base font-bold text-white">
-                Indexed Corpus ({documents.length})
-              </h3>
-              <p className="text-xs text-slate-400">Stored in FAISS IndexFlatIP &amp; Neo4j</p>
-            </div>
-            {documents.length > 0 && (
-              <button
-                onClick={() =>
-                  runAction('reset', async () => {
-                    await api.resetWorkspace();
-                    setStatusMsg({ ok: true, msg: 'Cleared all documents, FAISS indices, and graph nodes.' });
-                  })
-                }
-                className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
-              >
-                Clear All
-              </button>
-            )}
-          </div>
-
-          <div className="mt-4 flex-1 space-y-2.5 overflow-y-auto pr-1">
-            {documents.length === 0 ? (
-              <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-6 text-center text-xs text-slate-500">
-                No documents indexed yet. Click <strong>Instant Load</strong> on a dataset to begin.
-              </div>
-            ) : (
-              documents.map((doc) => (
-                <div
-                  key={doc.doc_id}
-                  className="rounded-xl border border-slate-800/90 bg-slate-900/65 p-3.5"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-semibold text-white">{doc.title}</div>
-                      <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-slate-400">
-                        <span className="text-violet-300">{doc.chunk_count} chunks</span>
-                        <span className="text-cyan-300">{doc.entity_count} entities</span>
-                        <span className="text-emerald-300">{doc.relation_count} edges</span>
-                        <span>{doc.source_type.toUpperCase()}</span>
-                      </div>
+            {tab === 'presets' && (
+              <div className="space-y-2.5">
+                <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                  Optional sample datasets for testing. Demo records are tracked separately from uploaded documents.
+                </div>
+                {presets.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#172B4D]">{p.title}</div>
+                      <p className="mt-0.5 text-[11px] text-[#64748B]">{p.description}</p>
                     </div>
                     <button
-                      onClick={() =>
-                        runAction(`del:${doc.doc_id}`, async () => {
-                          await api.deleteDocument(doc.doc_id);
-                        })
-                      }
-                      title="Delete Document"
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                      type="button"
+                      disabled={Boolean(busy)}
+                      onClick={() => handleLoadPreset(p.id)}
+                      className="shrink-0 rounded-md bg-[#172B4D] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F1E38] disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {busy === `preset:${p.id}` ? 'Loading...' : `Load (${p.doc_count})`}
                     </button>
                   </div>
-                </div>
-              ))
+                ))}
+              </div>
             )}
+          </div>
+        </div>
+
+        {/* Right: User Documents & Demo Documents Tables */}
+        <div className="space-y-5 lg:col-span-7">
+          {/* User Uploaded Documents */}
+          <div className="km-card">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[#172B4D]">
+                  Uploaded Documents ({userDocs.length})
+                </h2>
+              </div>
+
+              {documents.length > 0 && (
+                <div className="flex items-center gap-2">
+                  {confirmResetAll ? (
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <span className="text-rose-700">Clear entire workspace?</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runAction('reset', async () => {
+                            await api.resetWorkspace();
+                            setConfirmResetAll(false);
+                            setProcState('idle');
+                            setStatusMsg('Workspace cleared.');
+                          })
+                        }
+                        className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-700"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetAll(false)}
+                        className="rounded border border-[#E2E8F0] px-2 py-0.5 text-[#64748B]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetAll(true)}
+                      className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                    >
+                      Clear All
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                    <th className="px-4 py-2.5">Name</th>
+                    <th className="px-4 py-2.5">Type</th>
+                    <th className="px-4 py-2.5 text-right">Chunks</th>
+                    <th className="px-4 py-2.5 text-right">Entities</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0]">
+                  {userDocs.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-xs text-[#64748B]">
+                        No user documents uploaded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    userDocs.map((doc) => (
+                      <tr key={doc.doc_id} className="hover:bg-[#F8FAFC]">
+                        <td className="max-w-[200px] truncate px-4 py-2.5 font-medium text-[#172B4D]">
+                          {doc.title}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-[#64748B]">
+                          {doc.source_type.toUpperCase()}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono">{doc.chunk_count}</td>
+                        <td className="px-4 py-2.5 text-right font-mono">{doc.entity_count}</td>
+                        <td className="px-4 py-2.5">{renderDocStatus(doc)}</td>
+                        <td className="px-4 py-2.5 text-right">
+                          {confirmDeleteId === doc.doc_id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runAction(`del:${doc.doc_id}`, async () => {
+                                    await api.deleteDocument(doc.doc_id);
+                                    setConfirmDeleteId(null);
+                                    setProcState('indexed');
+                                    setStatusMsg(`Deleted "${doc.title}".`);
+                                  })
+                                }
+                                className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-medium text-white"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded border border-[#E2E8F0] px-1.5 py-0.5 text-[10px] text-[#64748B]"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(doc.doc_id)}
+                              title="Delete Document"
+                              className="rounded p-1 text-[#64748B] hover:bg-rose-50 hover:text-rose-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Demo Dataset Records (Separated) */}
+          <div className="km-card">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[#172B4D]">
+                  Demonstration Data ({demoDocs.length})
+                </h2>
+                <span className="rounded bg-amber-50 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-700">
+                  Demo Only
+                </span>
+              </div>
+
+              {demoDocs.length > 0 && (
+                <div>
+                  {confirmClearDemo ? (
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <span className="text-[#172B4D]">Remove demo records?</span>
+                      <button
+                        type="button"
+                        onClick={handleClearDemoData}
+                        className="rounded bg-[#172B4D] px-2 py-0.5 font-medium text-white hover:bg-[#0F1E38]"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearDemo(false)}
+                        className="rounded border border-[#E2E8F0] px-2 py-0.5 text-[#64748B]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearDemo(true)}
+                      className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#172B4D] hover:bg-[#F8FAFC]"
+                    >
+                      Clear Demo Data
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                    <th className="px-4 py-2">Sample Document</th>
+                    <th className="px-4 py-2 text-right">Chunks</th>
+                    <th className="px-4 py-2 text-right">Entities</th>
+                    <th className="px-4 py-2">Status</th>
+                    <th className="px-4 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0]">
+                  {demoDocs.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-xs text-[#64748B]">
+                        No demonstration datasets loaded.
+                      </td>
+                    </tr>
+                  ) : (
+                    demoDocs.map((doc) => (
+                      <tr key={doc.doc_id} className="hover:bg-[#F8FAFC]">
+                        <td className="max-w-[220px] truncate px-4 py-2 font-medium text-[#172B4D]">
+                          {doc.title}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono">{doc.chunk_count}</td>
+                        <td className="px-4 py-2 text-right font-mono">{doc.entity_count}</td>
+                        <td className="px-4 py-2">{renderDocStatus(doc)}</td>
+                        <td className="px-4 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              runAction(`del:${doc.doc_id}`, async () => {
+                                await api.deleteDocument(doc.doc_id);
+                                setProcState('indexed');
+                                setStatusMsg(`Removed demo document "${doc.title}".`);
+                              })
+                            }
+                            title="Remove Demo Document"
+                            className="rounded p-1 text-[#64748B] hover:bg-rose-50 hover:text-rose-700"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>
